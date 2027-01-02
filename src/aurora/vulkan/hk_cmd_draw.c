@@ -17357,6 +17357,132 @@ hk_heap_size(const struct hk_cmd_buffer *cmd)
    return dev->heap_slot_bytes[cmd->heap_slot];
 }
 
+static void
+hk_device_write_heap_desc_locked(struct hk_device *dev, void *map,
+                                 uint8_t slot, struct agx_bo *heap, size_t size)
+{
+   simple_mtx_assert_locked(&dev->heap_lock);
+   assert(slot < HK_HEAP_SLOTS && map != NULL);
+   static_assert(HK_HEAP_DESC_STRIDE_B >= sizeof(struct poly_heap) &&
+                    (HK_HEAP_DESC_STRIDE_B % 128u) == 0,
+                 "geometry heap descriptors must be 128-byte cacheline isolated");
+
+   const size_t offset = hk_heap_desc_offset(slot);
+   struct poly_heap *desc = (struct poly_heap *)((uint8_t *)map + offset);
+   *desc = (struct poly_heap){
+      .base = heap->va->addr,
+      .size = size,
+   };
+   agx_bo_sync_for_device(dev->rodata.heap_bo, offset, HK_HEAP_DESC_STRIDE_B);
+}
+
+static void
+hk_device_reap_retired_heap_bos_locked(struct hk_device *dev)
+{
+   simple_mtx_assert_locked(&dev->heap_lock);
+   if (!dev->heap_retired_bos || hk_device_lost_or_vm_error(dev))
+      return;
+
+   struct hk_heap_retired_bo **pp = &dev->heap_retired_bos;
+   while (*pp) {
+      struct hk_heap_retired_bo *node = *pp;
+      bool ready = true;
+      for (unsigned i = 0; i < node->queue_count; ++i) {
+         struct hk_queue *q = node->queues[i].queue;
+         const uint64_t target = node->queues[i].point;
+         if (!target)
+            continue;
+         uint64_t done = 0;
+         if (!hk_queue_query_progress(dev, q, target, NULL, &done) ||
+             done < target) {
+            ready = false;
+            break;
+         }
+      }
+      if (ready) {
+         *pp = node->next;
+         agx_bo_unreference(&dev->dev, node->bo);
+         free(node);
+      } else {
+         pp = &node->next;
+      }
+   }
+}
+
+void
+hk_device_reap_retired_heap_bos(struct hk_device *dev)
+{
+   simple_mtx_lock(&dev->heap_lock);
+   hk_device_reap_retired_heap_bos_locked(dev);
+   simple_mtx_unlock(&dev->heap_lock);
+}
+
+void
+hk_device_finish_geometry_heaps(struct hk_device *dev)
+{
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
+      dev->heap_slots[s] = NULL;
+   }
+   struct hk_heap_retired_bo *node = dev->heap_retired_bos;
+   dev->heap_retired_bos = NULL;
+   while (node) {
+      struct hk_heap_retired_bo *next = node->next;
+      agx_bo_unreference(&dev->dev, node->bo);
+      free(node);
+      node = next;
+   }
+}
+
+static struct hk_heap_retired_bo *
+hk_device_alloc_retired_heap_node(struct hk_device *dev)
+{
+   unsigned queue_count = 0;
+   if (dev->vk.queues.next != NULL) {
+      vk_foreach_queue(iter, &dev->vk) {
+         const struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+         if (!vk_queue_is_emulated(iter) && !q->is_video_encode)
+            queue_count++;
+      }
+   }
+
+   struct hk_heap_retired_bo *node =
+      calloc(1, sizeof(*node) + queue_count * sizeof(node->queues[0]));
+   if (!node)
+      return NULL;
+
+   node->queue_count = queue_count;
+   return node;
+}
+
+static void
+hk_device_retire_heap_bo_locked(struct hk_device *dev, struct agx_bo *bo,
+                                struct hk_heap_retired_bo *node)
+{
+   simple_mtx_assert_locked(&dev->heap_lock);
+   assert(bo && node);
+
+   node->bo = bo;
+   unsigned idx = 0;
+   if (dev->vk.queues.next != NULL) {
+      vk_foreach_queue(iter, &dev->vk) {
+         struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+         if (vk_queue_is_emulated(iter) || q->is_video_encode)
+            continue;
+         assert(idx < node->queue_count);
+         const uint64_t tl = p_atomic_read_u64(&q->drm.timeline_value);
+         const uint64_t sub = p_atomic_read_u64(&q->drm.submitted_timeline_value);
+         node->queues[idx].queue = q;
+         node->queues[idx].point = MAX2(tl, sub);
+         idx++;
+      }
+   }
+   assert(idx == node->queue_count);
+
+   node->next = dev->heap_retired_bos;
+   dev->heap_retired_bos = node;
+}
+
 static VkResult
 hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
 {
@@ -17376,22 +17502,16 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
 
    /* The geometry state buffer is initialized here and then is treated by
     * the CPU as rodata, even though the GPU uses it for scratch internally.
-    * A slot allocated again after a trim gets its new address here; no
-    * command buffer holds it, so the GPU is not using its descriptor.
+    * Each descriptor owns its own 128-byte cache line in dev->rodata.heap_bo
+    * so initializing or replacing one slot never disturbs neighbor slots.
     */
-   struct poly_heap *map = agx_bo_map(dev->rodata.heap_bo);
+   void *map = agx_bo_map(dev->rodata.heap_bo);
    if (!map) {
       agx_bo_unreference(&dev->dev, heap);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
-   map[slot] = (struct poly_heap){
-      .base = heap->va->addr,
-      .size = size,
-   };
-   agx_bo_sync_for_device(dev->rodata.heap_bo,
-                          (size_t)slot * sizeof(struct poly_heap),
-                          sizeof(struct poly_heap));
+   hk_device_write_heap_desc_locked(dev, map, slot, heap, size);
    dev->heap_slot_bytes[slot] = size;
    __atomic_store_n(&dev->heap_slots[slot], heap, __ATOMIC_RELEASE);
    return VK_SUCCESS;
@@ -17430,15 +17550,14 @@ static_assert(AGX_ROBUST_INDEX_MAX_COPY_B <= HK_GEOMETRY_HEAP_SIZE_B,
  * lost for it, so say what is missing.
  *
  * The slot size doubles past a slot of the current size that overflowed, up to
- * heap_slot_max_B. Recordings made afterwards fit: lease-mode devices replace
- * idle smaller slots when next leased (hk_cmd_lease_heap_slot()), and
- * round-robin multi-queue devices allocate fresh slots at the grown size while
- * unallocated slots remain and prefer full-size slots (hk_cmd_next_heap_slot())
- * while keeping older slots intact in case another queue still executes against
- * them. Once all slots are allocated on a round-robin multi-queue device, no
- * larger slot can be allocated, so growth stops at the current size. A command
- * buffer recorded before the growth keeps its smaller slot until it is reset,
- * as its commands hold the slot's address and size, and may overflow it again.
+ * heap_slot_max_B. Recordings made afterwards fit: both single-queue
+ * (hk_cmd_lease_heap_slot()) and multi-queue (hk_cmd_next_heap_slot()) devices
+ * track live command-buffer leases in heap_leases, allocate fresh slots at the
+ * grown size, and replace idle, GPU-complete smaller slots in place while
+ * retiring replaced BOs onto dev->heap_retired_bos until every live backing
+ * queue has passed its retirement-time timeline snapshot. A command buffer
+ * recorded before the growth keeps its smaller slot until it is reset, as its
+ * commands hold the slot's address and size, and may overflow it again.
  */
 void
 hk_device_grow_geometry_heap(struct hk_device *dev)
@@ -17453,18 +17572,8 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
    bool copy = false;
 
    simple_mtx_lock(&dev->heap_lock);
-   uint32_t max_B = dev->heap_slot_max_B;
-   if (!dev->heap_slot_reuse_enabled) {
-      bool has_unallocated = false;
-      for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
-         if (!dev->heap_slots[s]) {
-            has_unallocated = true;
-            break;
-         }
-      }
-      if (!has_unallocated)
-         max_B = MIN2(max_B, dev->heap_slot_size_B);
-   }
+   hk_device_reap_retired_heap_bos_locked(dev);
+   const uint32_t max_B = dev->heap_slot_max_B;
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
       const uint32_t report = p_atomic_read(&status[s]);
       if (!report)
@@ -17479,7 +17588,7 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
       } else if (slot_B < dev->heap_slot_size_B) {
          /* Older than the last growth. If it is not leased at that size any
           * more, the recording is gone. */
-         if ((!dev->heap_slot_reuse_enabled || dev->heap_leases[s]) &&
+         if (dev->heap_leases[s] &&
              dev->heap_slot_bytes[s] == slot_B &&
              !dev->heap_stale_logged) {
             dev->heap_stale_logged = true;
@@ -17526,34 +17635,108 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
                    "not drawn (reported once)");
 }
 
-/* Replace an idle slot smaller than heap_slot_size_B. No command buffer holds
- * it, so no GPU work uses it (as for trimming). On allocation failure the old
- * slot stays. */
-static void
+enum hk_heap_resize_result {
+   HK_HEAP_RESIZE_OK,
+   HK_HEAP_RESIZE_BUSY,
+   HK_HEAP_RESIZE_OOM,
+};
+
+static bool
+hk_heap_slot_user_gpu_complete_locked(struct hk_device *dev,
+                                      struct hk_heap_slot_user *user)
+{
+   simple_mtx_assert_locked(&user->lock);
+   if (!user->queue)
+      return true;
+
+   uint64_t done = 0;
+   return hk_queue_query_progress(dev, user->queue, user->point, NULL, &done) &&
+          done >= user->point;
+}
+
+/* Replace an idle, GPU-complete slot smaller than heap_slot_size_B.
+ *
+ * Requires ALL of:
+ *   (a) !dev->heap_leases[slot] (no live command buffer holds the slot),
+ *   (b) !hk_device_lost_or_vm_error(dev), and
+ *   (c) GPU completion of dev->heap_slot_users[slot] (checked via non-blocking
+ *       trylock on user->lock to avoid blocking or inverting lock order with
+ *       queue submission).
+ *
+ * The replaced BO is NEVER unreferenced synchronously: it moves onto
+ * dev->heap_retired_bos with a snapshot of every live backing queue's timeline
+ * point and is only unreferenced once all backing queues pass that snapshot or
+ * in hk_DestroyDevice(). On failure or busy, the old slot and its descriptor
+ * remain completely untouched. */
+static enum hk_heap_resize_result
 hk_device_resize_idle_heap_slot_locked(struct hk_device *dev, uint8_t slot)
 {
    simple_mtx_assert_locked(&dev->heap_lock);
    struct agx_bo *old = dev->heap_slots[slot];
    const uint32_t old_B = dev->heap_slot_bytes[slot];
    assert(old && !dev->heap_leases[slot]);
-   if (old_B >= dev->heap_slot_size_B || hk_device_lost_or_vm_error(dev))
-      return;
+   if (old_B >= dev->heap_slot_size_B)
+      return HK_HEAP_RESIZE_OK;
+   if (hk_device_lost_or_vm_error(dev))
+      return HK_HEAP_RESIZE_BUSY;
 
-   /* The descriptor map is known good: the old slot was allocated through
-    * it. */
-   struct poly_heap *map = agx_bo_map(dev->rodata.heap_bo);
-   assert(map);
-   __atomic_store_n(&dev->heap_slots[slot], NULL, __ATOMIC_RELEASE);
-   if (hk_device_alloc_geometry_heap_slot_locked(dev, slot) != VK_SUCCESS) {
-      map[slot] = (struct poly_heap){.base = old->va->addr, .size = old_B};
-      agx_bo_sync_for_device(dev->rodata.heap_bo,
-                             (size_t)slot * sizeof(struct poly_heap),
-                             sizeof(struct poly_heap));
-      dev->heap_slot_bytes[slot] = old_B;
-      __atomic_store_n(&dev->heap_slots[slot], old, __ATOMIC_RELEASE);
-      return;
+   /* Reap any previously retired BOs whose snapshots have completed before
+    * allocating or retiring another BO (never synchronously freeing `old`). */
+   hk_device_reap_retired_heap_bos_locked(dev);
+
+   struct hk_heap_slot_user *user = &dev->heap_slot_users[slot];
+   if (!hk_simple_mtx_trylock(&user->lock))
+      return HK_HEAP_RESIZE_BUSY;
+   const bool gpu_idle = hk_heap_slot_user_gpu_complete_locked(dev, user);
+   simple_mtx_unlock(&user->lock);
+   if (!gpu_idle)
+      return HK_HEAP_RESIZE_BUSY;
+
+   void *map = agx_bo_map(dev->rodata.heap_bo);
+   if (!map)
+      return HK_HEAP_RESIZE_OOM;
+
+   struct hk_heap_retired_bo *retired = hk_device_alloc_retired_heap_node(dev);
+   if (!retired)
+      return HK_HEAP_RESIZE_OOM;
+
+   const size_t size =
+      dev->heap_slot_size_B ? dev->heap_slot_size_B : HK_GEOMETRY_HEAP_SIZE_B;
+   perf_debug_dev(&dev->dev, "Resizing geometry heap slot %u (%u -> %zu MiB)",
+                  slot, old_B >> 20, size >> 20);
+   struct agx_bo *heap =
+      agx_bo_create(&dev->dev, size, 0, hk_device_gpu_only_bo_flags(dev),
+                    "Geometry heap");
+   if (!heap) {
+      free(retired);
+      return HK_HEAP_RESIZE_OOM;
    }
-   agx_bo_unreference(&dev->dev, old);
+
+   /* Re-verify user->lock and GPU completion while publishing the descriptor
+    * so no concurrent submit can overlap the dc civac or slot pointer swap. */
+   if (!hk_simple_mtx_trylock(&user->lock)) {
+      agx_bo_unreference(&dev->dev, heap);
+      free(retired);
+      return HK_HEAP_RESIZE_BUSY;
+   }
+   if (!hk_heap_slot_user_gpu_complete_locked(dev, user) ||
+       hk_device_lost_or_vm_error(dev)) {
+      simple_mtx_unlock(&user->lock);
+      agx_bo_unreference(&dev->dev, heap);
+      free(retired);
+      return HK_HEAP_RESIZE_BUSY;
+   }
+
+   hk_device_write_heap_desc_locked(dev, map, slot, heap, size);
+   dev->heap_slot_bytes[slot] = size;
+   __atomic_store_n(&dev->heap_slots[slot], heap, __ATOMIC_RELEASE);
+   user->queue = NULL;
+   user->point = 0;
+   user->external = false;
+   simple_mtx_unlock(&user->lock);
+
+   hk_device_retire_heap_bo_locked(dev, old, retired);
+   return HK_HEAP_RESIZE_OK;
 }
 
 /*
@@ -17602,62 +17785,89 @@ hk_device_has_single_heap_queue(struct hk_device *dev)
    return heap_backing != NULL;
 }
 
+/*
+ * On a multi-backing-queue device, rotate across HK_HEAP_SLOTS in ring order so
+ * concurrent queues rarely collide on a slot, while leasing each slot to the
+ * recording command buffer until reset/free. Any unallocated slot is allocated
+ * at heap_slot_size_B, and any idle (unleased), GPU-complete undersized slot is
+ * resized in place under heap_lock (with deferred BO retirement) before being
+ * leased, while leased or GPU-busy slots stay completely untouched.
+ */
 static VkResult
-hk_cmd_next_heap_slot(struct hk_device *dev, uint8_t *slot_out)
+hk_cmd_next_heap_slot(struct hk_cmd_buffer *cmd, uint8_t *slot_out)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    simple_mtx_lock(&dev->heap_lock);
    const uint8_t start = dev->heap_next_slot % HK_HEAP_SLOTS;
+   const bool can_resize = !hk_device_lost_or_vm_error(dev);
    uint8_t slot = start;
    uint8_t best_slot = start;
    uint32_t best_bytes = 0;
    bool found = false;
+   bool alloc_failed = false;
+   VkResult alloc_res = VK_SUCCESS;
+   VkResult result = VK_SUCCESS;
+
    for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
       const uint8_t cand = (start + i) % HK_HEAP_SLOTS;
-      if (!dev->heap_slots[cand] ||
-          dev->heap_slot_bytes[cand] >= dev->heap_slot_size_B) {
+      if (!dev->heap_slots[cand]) {
+         if (!alloc_failed) {
+            alloc_res = hk_device_alloc_geometry_heap_slot_locked(dev, cand);
+            if (alloc_res == VK_SUCCESS) {
+               slot = cand;
+               found = true;
+               break;
+            }
+            alloc_failed = true;
+         }
+         continue;
+      }
+
+      if (dev->heap_slot_bytes[cand] < dev->heap_slot_size_B &&
+          !dev->heap_leases[cand] && can_resize && !alloc_failed) {
+         if (hk_device_resize_idle_heap_slot_locked(dev, cand) ==
+             HK_HEAP_RESIZE_OOM)
+            alloc_failed = true;
+      }
+
+      if (dev->heap_slot_bytes[cand] >= dev->heap_slot_size_B) {
          slot = cand;
          found = true;
          break;
       }
+
       if (dev->heap_slot_bytes[cand] > best_bytes) {
          best_bytes = dev->heap_slot_bytes[cand];
          best_slot = cand;
       }
    }
-   if (!found)
-      slot = best_slot;
-   dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
 
-   VkResult result = VK_SUCCESS;
-   if (!dev->heap_slots[slot]) {
-      result = hk_device_alloc_geometry_heap_slot_locked(dev, slot);
-      if (result != VK_SUCCESS) {
-         uint8_t fallback = 0;
-         uint32_t fallback_bytes = 0;
-         for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
-            const uint8_t cand = (start + i) % HK_HEAP_SLOTS;
-            if (dev->heap_slots[cand] &&
-                dev->heap_slot_bytes[cand] > fallback_bytes) {
-               fallback_bytes = dev->heap_slot_bytes[cand];
-               fallback = cand;
-            }
-         }
-         if (fallback_bytes > 0) {
-            slot = fallback;
-            dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
-            result = VK_SUCCESS;
-         }
+   if (!found) {
+      if (best_bytes > 0) {
+         slot = best_slot;
+      } else if (start != 0 && !dev->heap_slots[0]) {
+         /* Preserve the round-robin ring's slot-0 fallback if no slot was
+          * allocated, keeping the allocation and lease atomic under heap_lock. */
+         slot = 0;
+         result = hk_device_alloc_geometry_heap_slot_locked(dev, 0);
+      } else {
+         result = alloc_res != VK_SUCCESS ? alloc_res
+                                          : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+   }
+
+   if (result == VK_SUCCESS) {
+      assert(dev->heap_slots[slot] != NULL);
+      dev->heap_next_slot = (slot + 1) % HK_HEAP_SLOTS;
+      if (!(cmd->heap_leased & BITFIELD_BIT(slot))) {
+         dev->heap_leases[slot]++;
+         cmd->heap_leased |= BITFIELD_BIT(slot);
       }
    }
    simple_mtx_unlock(&dev->heap_lock);
 
-   /* Preserve the round-robin ring's slot-0 fallback if no slot was allocated. */
-   if (result != VK_SUCCESS && slot != 0) {
-      slot = 0;
-      result = hk_device_ensure_geometry_heap(dev);
-   }
-
-   *slot_out = slot;
+   if (result == VK_SUCCESS)
+      *slot_out = slot;
    return result;
 }
 
@@ -17798,22 +18008,31 @@ void
 hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!dev->heap_slot_reuse_enabled ||
-       (!cmd->heap_leased && !p_atomic_read(&dev->heap_idle_extra)))
+   if (!cmd->heap_leased &&
+       (!dev->heap_slot_reuse_enabled || !p_atomic_read(&dev->heap_idle_extra)))
       return;
 
    simple_mtx_lock(&dev->heap_lock);
-   const int64_t now_ns = os_time_get_nano();
-   u_foreach_bit(s, cmd->heap_leased) {
-      assert(dev->heap_leases[s] > 0);
-      if (--dev->heap_leases[s] == 0) {
-         dev->heap_idle_ns[s] = now_ns;
-         if (s > 0)
-            p_atomic_inc(&dev->heap_idle_extra);
+   if (dev->heap_slot_reuse_enabled) {
+      const int64_t now_ns = os_time_get_nano();
+      u_foreach_bit(s, cmd->heap_leased) {
+         assert(dev->heap_leases[s] > 0);
+         if (--dev->heap_leases[s] == 0) {
+            dev->heap_idle_ns[s] = now_ns;
+            if (s > 0)
+               p_atomic_inc(&dev->heap_idle_extra);
+         }
       }
+      cmd->heap_leased = 0;
+      hk_device_trim_heap_slots_locked(dev, now_ns);
+   } else {
+      u_foreach_bit(s, cmd->heap_leased) {
+         assert(dev->heap_leases[s] > 0);
+         --dev->heap_leases[s];
+      }
+      cmd->heap_leased = 0;
    }
-   cmd->heap_leased = 0;
-   hk_device_trim_heap_slots_locked(dev, now_ns);
+   hk_device_reap_retired_heap_bos_locked(dev);
    simple_mtx_unlock(&dev->heap_lock);
 }
 
@@ -17827,7 +18046,7 @@ hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd)
       if (dev->heap_slot_reuse_enabled)
          result = hk_cmd_lease_heap_slot(cmd, &slot);
       else
-         result = hk_cmd_next_heap_slot(dev, &slot);
+         result = hk_cmd_next_heap_slot(cmd, &slot);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return false;
@@ -17851,8 +18070,7 @@ hk_heap(struct hk_cmd_buffer *cmd)
    if (!cmd->uses_heap) {
       perf_debug(cmd, "Freeing heap");
       const uint8_t slot = cmd->heap_slot;
-      const uint64_t addr =
-         dev->rodata.heap + (uint64_t)slot * sizeof(struct poly_heap);
+      const uint64_t addr = hk_heap_desc_addr(dev, slot);
       hk_sync_heap_slot_used(cmd, slot);
       hk_queue_reset_heap(cmd, addr);
 
@@ -17863,7 +18081,7 @@ hk_heap(struct hk_cmd_buffer *cmd)
       cmd->current_cs.gfx->intra_pack_valid = false;
    }
 
-   return dev->rodata.heap + (uint64_t)cmd->heap_slot * sizeof(struct poly_heap);
+   return hk_heap_desc_addr(dev, cmd->heap_slot);
 }
 
 static uint64_t

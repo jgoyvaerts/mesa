@@ -203,12 +203,19 @@ struct hk_frame_anatomy;
 struct hk_compute_kick;
 
 /* Initial size of a geometry heap slot (hk_cmd_draw.c). A pass that needs
- * more grows the slots of a single-backing-queue device; see
+ * more grows the slots up to heap_slot_max_B; see
  * hk_device_grow_geometry_heap(). */
 #define HK_GEOMETRY_HEAP_SIZE_B (128ull * 1024 * 1024)
 
 /* Largest slot: poly_heap::size is a 32-bit byte count. */
 #define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
+
+/* Byte stride between per-slot struct poly_heap descriptors in
+ * dev->rodata.heap_bo. Isolating each 32-byte descriptor on its own 128-byte
+ * Apple Silicon L2/SLC cache line ensures CPU initialization or replacement
+ * (and its dc civac flush) of one slot never clobbers live GPU updates to an
+ * adjacent slot or to the trailing heap_overflow[] words. */
+#define HK_HEAP_DESC_STRIDE_B 128u
 
 /* The last submission that used a geometry heap slot, on a device where
  * several backing queues can (hk_heap_slots_wait()). */
@@ -221,6 +228,42 @@ struct hk_heap_slot_user {
    /* The point may wait for the host or for external work. */
    bool external;
 };
+
+struct hk_heap_retired_queue_point {
+   struct hk_queue *queue;
+   uint64_t point;
+};
+
+/* Replaced geometry heap BO kept alive on dev->heap_retired_bos until every
+ * live backing queue has passed its retirement-time timeline snapshot (or
+ * hk_DestroyDevice() after all queues are destroyed). */
+struct hk_heap_retired_bo {
+   struct hk_heap_retired_bo *next;
+   struct agx_bo *bo;
+   unsigned queue_count;
+   struct hk_heap_retired_queue_point queues[];
+};
+
+static inline bool
+hk_simple_mtx_trylock(simple_mtx_t *mtx)
+{
+#if UTIL_FUTEX_SUPPORTED
+   TS(__tsan_mutex_pre_lock(mtx, __tsan_mutex_try_lock));
+   uint32_t c = p_atomic_cmpxchg(&mtx->val, 0, 1);
+   assert(c != _SIMPLE_MTX_INVALID_VALUE);
+   if (c != 0) {
+      TS(__tsan_mutex_post_lock(mtx, __tsan_mutex_try_lock |
+                                     __tsan_mutex_try_lock_failed, 0));
+      return false;
+   }
+   TS(__tsan_mutex_post_lock(mtx, __tsan_mutex_try_lock, 0));
+   HG(ANNOTATE_RWLOCK_ACQUIRED(mtx, 1));
+   return true;
+#else
+   _simple_mtx_init_with_once(mtx);
+   return mtx_trylock(&mtx->mtx) == thrd_success;
+#endif
+}
 
 struct hk_device {
    struct vk_device vk;
@@ -1013,19 +1056,25 @@ struct hk_device {
    struct vk_device_dispatch_table cmd_dispatch;
 
    /* Heaps used for GPU-side memory allocation for geometry/tessellation and
-    * software index robustness. Each ring slot is a full 128 MiB buffer, so
-    * per-pass capacity is never reduced while distinct slots execute without
-    * global serialization. On a single backing graphics queue, slots are
-    * leased to command buffers and idle slots other than 0 can be trimmed.
-    * Multiple backing graphics queues retain the round-robin ring, and
+    * software index robustness. Each ring slot starts at 128 MiB and grows up
+    * to heap_slot_max_B on overflow, so per-pass capacity is never reduced
+    * while distinct slots execute without global serialization. Every device
+    * tracks live command-buffer leases in heap_leases so idle, GPU-complete
+    * undersized slots can be replaced in place safely while retired BOs stay
+    * pinned on heap_retired_bos until all backing queues pass retirement. On a
+    * single backing graphics queue, idle slots are eagerly reused and idle
+    * slots other than 0 can be trimmed. Multiple backing graphics queues retain
+    * round-robin selection across the ring without idle trimming, and
     * heap_slot_users orders their submissions that share a slot.
     */
    bool heap_slot_reuse_enabled;
    /* The backing graphics queue runs one command after another
     * (hk_sync_queue::serialize), so its command buffers share one slot. */
    bool heap_queue_serialized;
-   /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
+   /* Allocation, cursor updates, retirement, and lease bookkeeping use
+    * heap_lock. */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
+   struct hk_heap_retired_bo *heap_retired_bos;
    uint32_t heap_next_slot;
    /* Live command buffers holding each slot. */
    uint32_t heap_leases[HK_HEAP_SLOTS];
@@ -1519,10 +1568,25 @@ hk_queue_serialized(const struct hk_device *dev)
              AGX_CS_GENERATION_AGX2;
 }
 
+static inline size_t
+hk_heap_desc_offset(uint8_t slot)
+{
+   assert(slot < HK_HEAP_SLOTS);
+   return (size_t)slot * HK_HEAP_DESC_STRIDE_B;
+}
+
+static inline uint64_t
+hk_heap_desc_addr(const struct hk_device *dev, uint8_t slot)
+{
+   return dev->rodata.heap + hk_heap_desc_offset(slot);
+}
+
 bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
 void hk_cmd_release_heap_slots(struct hk_cmd_buffer *cmd);
+void hk_device_reap_retired_heap_bos(struct hk_device *dev);
+void hk_device_finish_geometry_heaps(struct hk_device *dev);
 VkResult hk_upload_rodata(struct hk_device *dev);
 void hk_device_grow_geometry_heap(struct hk_device *dev);
 VkResult hk_check_status(struct vk_device *device);

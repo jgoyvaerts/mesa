@@ -1032,6 +1032,11 @@ unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
                                        unsigned *reset_count_out,
                                        unsigned *same_submit_fb_out);
 
+struct hk_queue_done_cache;
+bool hk_queue_query_progress(struct hk_device *dev, struct hk_queue *queue,
+                             uint64_t target, struct hk_queue_done_cache *cache,
+                             uint64_t *done_out);
+
 bool hk_queue_timeline_point_retired(struct hk_device *dev,
                                      struct hk_queue *queue, uint64_t point);
 
