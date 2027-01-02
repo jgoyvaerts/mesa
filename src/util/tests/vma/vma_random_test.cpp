@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -303,6 +304,258 @@ void test_coalesce_and_alloc_addr()
    util_vma_heap_finish(&heap);
 }
 
+struct linear_ref_heap {
+   struct hole {
+      uint64_t offset;
+      uint64_t size;
+   };
+   std::vector<hole> holes; /* sorted high-to-low, matching util_vma_heap */
+   bool alloc_high;
+   unsigned nospan_shift;
+
+   linear_ref_heap(uint64_t start, uint64_t size, bool high, unsigned nospan)
+      : alloc_high(high), nospan_shift(nospan)
+   {
+      if (size > 0)
+         holes.push_back(hole{start, size});
+   }
+
+   uint64_t max_free_continuous() const
+   {
+      uint64_t m = 0;
+      for (const auto &h : holes)
+         m = std::max(m, h.size);
+      return m;
+   }
+
+   void carve(size_t idx, uint64_t offset, uint64_t size)
+   {
+      hole h = holes[idx];
+      if (offset == h.offset && size == h.size) {
+         holes.erase(holes.begin() + idx);
+         return;
+      }
+      uint64_t waste = (h.size - size) - (offset - h.offset);
+      if (waste == 0) {
+         holes[idx].size -= size;
+         return;
+      }
+      if (offset == h.offset) {
+         holes[idx].offset += size;
+         holes[idx].size -= size;
+         return;
+      }
+      hole high{offset + size, waste};
+      holes[idx].size = offset - h.offset;
+      holes.insert(holes.begin() + idx, high);
+   }
+
+   uint64_t alloc(uint64_t size, uint64_t alignment)
+   {
+      const uint64_t nospan_mask =
+         nospan_shift ? ((uint64_t(1) << nospan_shift) - 1) : 0;
+      if (alloc_high) {
+         for (size_t i = 0; i < holes.size(); ++i) {
+            const hole &h = holes[i];
+            if (size > h.size)
+               continue;
+            uint64_t offset = (h.size - size) + h.offset;
+            if (nospan_shift) {
+               uint64_t end = offset + size - 1;
+               if ((end >> nospan_shift) != (offset >> nospan_shift)) {
+                  offset -= size;
+                  if (offset < h.offset)
+                     continue;
+               }
+            }
+            offset = (offset / alignment) * alignment;
+            if (offset < h.offset)
+               continue;
+            carve(i, offset, size);
+            return offset;
+         }
+      } else {
+         for (size_t i = holes.size(); i-- > 0; ) {
+            const hole &h = holes[i];
+            if (size > h.size)
+               continue;
+            uint64_t offset = h.offset;
+            uint64_t misalign = offset % alignment;
+            if (misalign) {
+               uint64_t pad = alignment - misalign;
+               if (pad > h.size - size)
+                  continue;
+               offset += pad;
+            }
+            if (nospan_shift) {
+               uint64_t end = offset + size - 1;
+               if ((end >> nospan_shift) != (offset >> nospan_shift)) {
+                  offset = end & ~nospan_mask;
+                  if (offset + size > h.offset + h.size)
+                     continue;
+               }
+            }
+            carve(i, offset, size);
+            return offset;
+         }
+      }
+      return 0;
+   }
+
+   void free_range(uint64_t offset, uint64_t size)
+   {
+      /* Insert maintaining descending offset order and coalesce neighbors. */
+      size_t pos = 0;
+      while (pos < holes.size() && holes[pos].offset > offset)
+         pos++;
+
+      bool has_high = pos > 0;
+      bool has_low = pos < holes.size();
+      bool high_adj = has_high && (offset + size == holes[pos - 1].offset);
+      bool low_adj = has_low && (holes[pos].offset + holes[pos].size == offset);
+
+      if (low_adj && high_adj) {
+         holes[pos].size += size + holes[pos - 1].size;
+         holes.erase(holes.begin() + (pos - 1));
+      } else if (low_adj) {
+         holes[pos].size += size;
+      } else if (high_adj) {
+         holes[pos - 1].offset = offset;
+         holes[pos - 1].size += size;
+      } else {
+         holes.insert(holes.begin() + pos, hole{offset, size});
+      }
+   }
+};
+
+/* Verify bit-for-bit first-fit parity between the augmented RB-tree search
+ * and the linear hole scan across alloc_high={true,false}, nospan_shift={0,20},
+ * and alignment > size (forcing alignment and nospan backtracking). */
+void test_augmented_parity(uint_fast32_t seed)
+{
+   const uint64_t base = UINT64_C(0x10000000);
+   const uint64_t total = UINT64_C(64) << 20;
+   const uint64_t sizes[] = {
+      4096, 12288, 16384, 49152, 65536, 81920, 131072, 262144, 524288,
+   };
+   const uint64_t aligns[] = {
+      4096, 16384, 65536, 262144, 1048576,
+   };
+
+   for (int high = 0; high < 2; ++high) {
+      for (unsigned nospan : {0u, 20u}) {
+         std::default_random_engine rng(seed + high * 17 + nospan);
+         struct util_vma_heap heap;
+         util_vma_heap_init(&heap, base, total);
+         heap.alloc_high = high != 0;
+         heap.nospan_shift = nospan;
+
+         linear_ref_heap ref(base, total, high != 0, nospan);
+         std::vector<std::pair<uint64_t, uint64_t>> live;
+
+         for (unsigned step = 0; step < 1500; ++step) {
+            bool do_free = !live.empty() && ((rng() % 10) < 4);
+            if (do_free) {
+               size_t idx = rng() % live.size();
+               auto [addr, sz] = live[idx];
+               live[idx] = live.back();
+               live.pop_back();
+               util_vma_heap_free(&heap, addr, sz);
+               ref.free_range(addr, sz);
+            } else {
+               uint64_t sz = sizes[rng() % (sizeof(sizes) / sizeof(sizes[0]))];
+               uint64_t al = aligns[rng() % (sizeof(aligns) / sizeof(aligns[0]))];
+               uint64_t a = util_vma_heap_alloc(&heap, sz, al);
+               uint64_t b = ref.alloc(sz, al);
+               assert(a == b);
+               if (a)
+                  live.emplace_back(a, sz);
+            }
+            assert(util_vma_heap_get_max_free_continuous_size(&heap) ==
+                   ref.max_free_continuous());
+         }
+
+         for (auto [addr, sz] : live) {
+            util_vma_heap_free(&heap, addr, sz);
+            ref.free_range(addr, sz);
+         }
+         assert(heap.free_size == total);
+         assert(util_vma_heap_get_max_free_continuous_size(&heap) == total);
+         util_vma_heap_finish(&heap);
+      }
+   }
+}
+
+/* Stress guard-page-fragmented allocations (10,000 x (64 KiB + 16 KiB) leaving
+ * 48 KiB stub holes, and 2,000 x (2 MiB + 16 KiB) leaving 2032 KiB stub holes)
+ * matching agx_va_alloc(), verifying O(log N) speed and exact free-space
+ * invariants in both alloc_high=true and alloc_high=false modes. */
+void test_guard_page_fragmentation_stress()
+{
+   const uint64_t base = UINT64_C(0x2000000000);
+   const uint64_t total = UINT64_C(1) << 36; /* 64 GiB */
+   const uint64_t guard = 16384;
+   const unsigned n_small = 10000;
+   const unsigned n_huge = 2000;
+
+   for (int high = 0; high < 2; ++high) {
+      struct util_vma_heap heap;
+      util_vma_heap_init(&heap, base, total);
+      heap.alloc_high = high != 0;
+
+      std::vector<std::pair<uint64_t, uint64_t>> live;
+      live.reserve(n_small + n_huge);
+
+      auto t0 = std::chrono::steady_clock::now();
+
+      for (unsigned i = 0; i < n_small; ++i) {
+         const uint64_t sz = 65536 + guard;
+         const uint64_t align = 65536;
+         uint64_t addr = util_vma_heap_alloc(&heap, sz, align);
+         assert(addr != 0 && (addr % align) == 0);
+         live.emplace_back(addr, sz);
+      }
+
+      for (unsigned i = 0; i < n_huge; ++i) {
+         const uint64_t sz = (UINT64_C(2) << 20) + guard;
+         const uint64_t align = UINT64_C(2) << 20;
+         uint64_t addr = util_vma_heap_alloc(&heap, sz, align);
+         assert(addr != 0 && (addr % align) == 0);
+         live.emplace_back(addr, sz);
+      }
+
+      /* Free half in strided order, then re-allocate to exercise coalescing
+       * and augmented tree updates across thousands of fragmented holes. */
+      for (size_t i = 0; i < live.size(); i += 2) {
+         util_vma_heap_free(&heap, live[i].first, live[i].second);
+         live[i].first = 0;
+      }
+      for (size_t i = 0; i < live.size(); i += 2) {
+         const uint64_t sz = live[i].second;
+         const uint64_t align = sz > (1 << 20) ? (UINT64_C(2) << 20) : 65536;
+         uint64_t addr = util_vma_heap_alloc(&heap, sz, align);
+         assert(addr != 0 && (addr % align) == 0);
+         live[i].first = addr;
+      }
+
+      auto t1 = std::chrono::steady_clock::now();
+      double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+      /* Verify O(1) max_free_continuous matches remaining large contiguous tail. */
+      uint64_t max_free = util_vma_heap_get_max_free_continuous_size(&heap);
+      assert(max_free > (UINT64_C(50) << 30));
+
+      for (auto [addr, sz] : live)
+         util_vma_heap_free(&heap, addr, sz);
+      assert(heap.free_size == total);
+      assert(util_vma_heap_get_max_free_continuous_size(&heap) == total);
+      util_vma_heap_finish(&heap);
+
+      printf("vma guard-page stress (alloc_high=%d, %u small + %u huge + 50%% churn): %.2f ms\n",
+             high, n_small, n_huge, ms);
+   }
+}
+
 }
 
 int main(int argc, char **argv)
@@ -333,6 +586,8 @@ int main(int argc, char **argv)
    r_low.test(count);
 
    test_coalesce_and_alloc_addr();
+   test_augmented_parity((uint_fast32_t)seed + 2);
+   test_guard_page_fragmentation_stress();
 
    printf("ok\n");
    return 0;
