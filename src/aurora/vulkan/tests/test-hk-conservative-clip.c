@@ -64,6 +64,7 @@ static unsigned compared, skipped;
 struct clip_vertex {
    float pos[4];
    float dist[MAX_CLIP + NUM_VAR];
+   float bary[4];
 };
 
 struct clip_run {
@@ -84,6 +85,9 @@ clip_slot(struct clip_vertex *v, unsigned location)
       return v->dist + 4 * (location - VARYING_SLOT_CLIP_DIST0);
    case VARYING_SLOT_VAR0:
       return v->dist + MAX_CLIP;
+   case POLY_BARYCENTRIC_SLOT:
+   case POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT:
+      return v->bary;
    default:
       CHECK(!"unexpected varying");
       return NULL;
@@ -1002,6 +1006,93 @@ test_mesh_output_sizes(void)
    }
 }
 
+/* A depth-only conservative pass (VARYING_BIT_POS only, k0/k1/k2 dead) and a
+ * colour pass (varyings/barycentrics live, sharing l_i * inv_w[i] and u_i)
+ * must emit bit-identical clip-space positions on both the fast and near-plane
+ * paths so Reverse-Z EQUAL/GREATER_EQUAL G-buffer draws do not self-reject. */
+static void
+test_position_invariance(void)
+{
+   struct poly_passthrough_gs_key *k_pos =
+      calloc(1, poly_passthrough_gs_key_size(0));
+   struct poly_passthrough_gs_key *k_var =
+      calloc(1, poly_passthrough_gs_key_size(0));
+   CHECK(k_pos && k_var);
+
+   for (unsigned clips = 0; clips <= 2; clips += 2) {
+      memset(k_pos, 0, poly_passthrough_gs_key_size(0));
+      memset(k_var, 0, poly_passthrough_gs_key_size(0));
+      k_pos->prim = k_var->prim = MESA_PRIM_TRIANGLES;
+      k_pos->outputs = VARYING_BIT_POS | clip_slots(clips);
+      k_var->outputs = VARYING_BIT_POS | clip_slots(clips) | VARYING_BIT_VAR(0);
+      k_pos->clip_distance_array_size = k_var->clip_distance_array_size = clips;
+      k_var->barycentrics = 3;
+      for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+         k_pos->output_components[i] = k_var->output_components[i] = 4;
+         k_pos->output_types[i] = k_var->output_types[i] = nir_type_float32;
+      }
+
+      nir_shader *gs_pos = conservative_gs(k_pos);
+      nir_shader *gs_var = conservative_gs(k_var);
+      NIR_PASS(_, gs_pos, nir_opt_algebraic_late);
+      NIR_PASS(_, gs_pos, nir_opt_copy_prop);
+      NIR_PASS(_, gs_pos, nir_opt_dce);
+      nir_index_ssa_defs(nir_shader_get_entrypoint(gs_pos));
+      NIR_PASS(_, gs_var, nir_opt_algebraic_late);
+      NIR_PASS(_, gs_var, nir_opt_copy_prop);
+      NIR_PASS(_, gs_var, nir_opt_dce);
+      nir_index_ssa_defs(nir_shader_get_entrypoint(gs_var));
+
+      /* Deterministic perspective triangles covering both the fast path
+       * (all w > 0 with distinct depths) and the near-plane-crossing path
+       * (one vertex behind w <= 0). */
+      static const struct clip_vertex tris[][3] = {
+         {
+            {{ -3.7f, -2.1f, 0.37f,  7.3f }, { 0.4f,  0.2f }},
+            {{  5.9f, -1.3f, 0.19f, 13.7f }, { 0.3f,  0.5f }},
+            {{  0.8f,  6.4f, 0.28f, 11.1f }, { 0.2f, -0.1f }},
+         },
+         {
+            {{ -0.9f, -1.7f, 0.041f,  3.1f }, {  0.5f, 0.3f }},
+            {{  4.2f,  0.6f, 0.019f, 19.3f }, { -0.2f, 0.4f }},
+            {{ -2.4f,  5.1f, 0.027f,  8.9f }, {  0.1f, 0.6f }},
+         },
+         {
+            {{ -1.2f, -0.8f, 0.90f, -0.5f }, {  0.5f, 0.4f }},
+            {{  4.3f, -2.7f, 0.21f,  9.7f }, {  0.2f, 0.3f }},
+            {{  1.1f,  5.2f, 0.14f, 14.3f }, { -0.1f, 0.2f }},
+         },
+         {
+            {{  0.4f, -0.3f, 1.10f, -1.7f }, { 0.3f,  0.5f }},
+            {{ -6.1f,  2.2f, 0.17f, 11.3f }, { 0.4f, -0.2f }},
+            {{  3.5f,  4.9f, 0.09f, 17.9f }, { 0.2f,  0.1f }},
+         },
+      };
+
+      for (unsigned t = 0; t < ARRAY_SIZE(tris); ++t) {
+         struct clip_run r_pos = {0}, r_var = {0};
+         memcpy(r_pos.in, tris[t], sizeof(r_pos.in));
+         memcpy(r_var.in, tris[t], sizeof(r_var.in));
+         set_viewport_params(&r_pos.params);
+         set_viewport_params(&r_var.params);
+         run_shader(gs_pos, gs_intrinsic, &r_pos);
+         run_shader(gs_var, gs_intrinsic, &r_var);
+         CHECK(r_pos.count >= 3);
+         CHECK(r_pos.count == r_var.count);
+         for (unsigned v = 0; v < r_pos.count; ++v) {
+            CHECK(memcmp(r_pos.out[v].pos, r_var.out[v].pos,
+                         sizeof(r_pos.out[v].pos)) == 0);
+         }
+      }
+
+      ralloc_free(gs_pos);
+      ralloc_free(gs_var);
+   }
+
+   free(k_pos);
+   free(k_var);
+}
+
 int
 main(void)
 {
@@ -1018,6 +1109,7 @@ main(void)
       mesh.fs[clips] = one.fs[clips];
    }
    test_mesh_output_sizes();
+   test_position_invariance();
    test_cases(&s);
    test_cases(&mesh);
    test_special(&s);

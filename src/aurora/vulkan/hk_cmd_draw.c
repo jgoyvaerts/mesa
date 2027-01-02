@@ -34691,6 +34691,17 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    /* Only preload position and clip/cull distances before dilation; user
     * varyings are loaded at emission (or in the terminal block when outputs
     * are deferred). */
+   const uint32_t saved_fp_math_ctrl = b->fp_math_ctrl;
+   /* Dilation and pos_out must evaluate identically whether the caller is a
+    * depth-only pass (k0/k1/k2 dead) or a color pass (k0/k1/k2 live, making
+    * l_i * inv_w[i] and u_i multi-use). Forbid reassociation, transforms, and
+    * implicit FMA contraction across position math; explicit nir_ffma below
+    * keeps the fused form invariant across both. */
+   const uint32_t pos_fp_math_ctrl =
+      saved_fp_math_ctrl | nir_fp_no_reassoc | nir_fp_no_transform |
+      nir_fp_no_contract;
+   b->fp_math_ctrl = pos_fp_math_ctrl;
+
    nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3] = {0};
    u_foreach_bit64(loc, outputs) {
       if (!hk_conservative_is_clipping_input(loc))
@@ -34895,39 +34906,37 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
             nir_def *px = nir_channel(b, pt, 0);
             nir_def *py = nir_channel(b, pt, 1);
 
-            nir_def *l0 = nir_fmul(b,
-                                   nir_fsub(b,
-                                            nir_fmul(b, nir_fsub(b, t.x[1], px),
-                                                     nir_fsub(b, t.y[2], py)),
-                                            nir_fmul(b, nir_fsub(b, t.x[2], px),
-                                                     nir_fsub(b, t.y[1], py))),
-                                   inv_det);
-            nir_def *l1 = nir_fmul(b,
-                                   nir_fsub(b,
-                                            nir_fmul(b, nir_fsub(b, t.x[2], px),
-                                                     nir_fsub(b, t.y[0], py)),
-                                            nir_fmul(b, nir_fsub(b, t.x[0], px),
-                                                     nir_fsub(b, t.y[2], py))),
-                                   inv_det);
+            nir_def *l0 = nir_fmul(
+               b,
+               nir_ffma(b, nir_fsub(b, t.x[1], px), nir_fsub(b, t.y[2], py),
+                        nir_fneg(b, nir_fmul(b, nir_fsub(b, t.x[2], px),
+                                             nir_fsub(b, t.y[1], py)))),
+               inv_det);
+            nir_def *l1 = nir_fmul(
+               b,
+               nir_ffma(b, nir_fsub(b, t.x[2], px), nir_fsub(b, t.y[0], py),
+                        nir_fneg(b, nir_fmul(b, nir_fsub(b, t.x[0], px),
+                                             nir_fsub(b, t.y[2], py)))),
+               inv_det);
             nir_def *l2 = nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, l0, l1));
 
-            nir_def *iw = nir_fadd(b,
-                                   nir_fadd(b, nir_fmul(b, l0, t.inv_w[0]),
-                                            nir_fmul(b, l1, t.inv_w[1])),
-                                   nir_fmul(b, l2, t.inv_w[2]));
-            nir_def *w_lin = nir_fadd(
-               b, nir_fadd(b, nir_fmul(b, l0, t.w[0]), nir_fmul(b, l1, t.w[1])),
-               nir_fmul(b, l2, t.w[2]));
+            nir_def *iw = nir_ffma(
+               b, l2, t.inv_w[2],
+               nir_ffma(b, l0, t.inv_w[0], nir_fmul(b, l1, t.inv_w[1])));
+            nir_def *w_lin = nir_ffma(
+               b, l2, t.w[2],
+               nir_ffma(b, l0, t.w[0], nir_fmul(b, l1, t.w[1])));
             nir_def *w_out = nir_bcsel(
                b, nir_fgt_imm(b, iw, 1e-6f), nir_frcp(b, iw),
                nir_fmax(b, w_lin, nir_imm_float(b, 1e-6f)));
-            nir_def *z_out = nir_fadd(
-               b, nir_fadd(b, nir_fmul(b, l0, t.z[0]), nir_fmul(b, l1, t.z[1])),
-               nir_fmul(b, l2, t.z[2]));
+            nir_def *z_out = nir_ffma(
+               b, l2, t.z[2],
+               nir_ffma(b, l0, t.z[0], nir_fmul(b, l1, t.z[1])));
             nir_def *pos_out = nir_vec4(b, nir_fmul(b, px, w_out),
                                            nir_fmul(b, py, w_out),
                                            nir_fmul(b, z_out, w_out), w_out);
 
+            b->fp_math_ctrl = saved_fp_math_ctrl;
             nir_def *k0 = nir_fmul(b, nir_fmul(b, l0, t.inv_w[0]), w_out);
             nir_def *k1 = nir_fmul(b, nir_fmul(b, l1, t.inv_w[1]), w_out);
             nir_def *k2 = nir_fmul(b, nir_fmul(b, l2, t.inv_w[2]), w_out);
@@ -34941,6 +34950,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                   flat_outputs, indices, weight_slots, pos_out, k0, k1, k2, l0,
                   l1);
             }
+            b->fp_math_ctrl = pos_fp_math_ctrl;
             nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
          }
          nir_pop_loop(b, NULL);
@@ -35223,11 +35233,18 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                               b, nir_build_deref_var(b, poly_a), vidx));
                      nir_def *px = nir_channel(b, pt, 0);
                      nir_def *py = nir_channel(b, pt, 1);
-                     nir_def *q = nir_vec3(b, px, py, nir_imm_float(b, 1.0f));
-
-                     nir_def *r0 = nir_fdot3(b, t.c[0], q);
-                     nir_def *r1 = nir_fdot3(b, t.c[1], q);
-                     nir_def *r2 = nir_fdot3(b, t.c[2], q);
+                     nir_def *r0 = nir_ffma(
+                        b, nir_channel(b, t.c[0], 0), px,
+                        nir_ffma(b, nir_channel(b, t.c[0], 1), py,
+                                 nir_channel(b, t.c[0], 2)));
+                     nir_def *r1 = nir_ffma(
+                        b, nir_channel(b, t.c[1], 0), px,
+                        nir_ffma(b, nir_channel(b, t.c[1], 1), py,
+                                 nir_channel(b, t.c[1], 2)));
+                     nir_def *r2 = nir_ffma(
+                        b, nir_channel(b, t.c[2], 0), px,
+                        nir_ffma(b, nir_channel(b, t.c[2], 1), py,
+                                 nir_channel(b, t.c[2], 2)));
                      nir_def *u0 = nir_fmul(b, r0, inv_det_m);
                      nir_def *u1 = nir_fmul(b, r1, inv_det_m);
                      nir_def *u2 = nir_fmul(b, r2, inv_det_m);
@@ -35235,15 +35252,14 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                      nir_def *iw_safe = nir_fmax(b, iw_scaled, eps);
                      nir_def *inv_iw = nir_frcp(b, iw_safe);
                      nir_def *w_out = nir_fmul(b, t.scale, inv_iw);
-                     nir_def *z_out =
-                        nir_fadd(b,
-                                 nir_fadd(b, nir_fmul(b, u0, t.z[0]),
-                                          nir_fmul(b, u1, t.z[1])),
-                                 nir_fmul(b, u2, t.z[2]));
+                     nir_def *z_out = nir_ffma(
+                        b, u2, t.z[2],
+                        nir_ffma(b, u0, t.z[0], nir_fmul(b, u1, t.z[1])));
                      nir_def *pos_out = nir_vec4(
                         b, nir_fmul(b, px, w_out), nir_fmul(b, py, w_out),
                         nir_fmul(b, z_out, w_out), w_out);
 
+                     b->fp_math_ctrl = saved_fp_math_ctrl;
                      nir_def *k0 = nir_fmul(b, u0, inv_iw);
                      nir_def *k1 = nir_fmul(b, u1, inv_iw);
                      nir_def *k2 =
@@ -35259,6 +35275,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                            clip_planes ? late_vals : in_vals, flat_outputs,
                            indices, weight_slots, pos_out, k0, k1, k2, k0, k1);
                      }
+                     b->fp_math_ctrl = pos_fp_math_ctrl;
                      nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
                   }
                   nir_pop_loop(b, NULL);
@@ -35340,6 +35357,8 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_pop_if(b, NULL);
    if (clip_planes)
       nir_pop_if(b, NULL);
+
+   b->fp_math_ctrl = saved_fp_math_ctrl;
 
    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
