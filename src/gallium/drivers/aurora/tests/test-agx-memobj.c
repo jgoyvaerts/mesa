@@ -614,6 +614,108 @@ check_layered_depth_stencil(struct pipe_screen *screen)
    screen->memobj_destroy(screen, small);
 }
 
+static void
+check_clear_buffer_bo_offset_alignment(struct pipe_screen *screen,
+                                       struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   pctx->flush(pctx, NULL, 0);
+
+   struct pipe_memory_object *pmemobj =
+      create_memobj_with_size(screen, AIL_PAGESIZE, false, 0x55);
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+   uint8_t *bo_map = agx_bo_map(memobj->bo);
+
+   struct pipe_resource buf_templ = {
+      .target = PIPE_BUFFER,
+      .format = PIPE_FORMAT_R8_UNORM,
+      .width0 = 128,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_SHADER_BUFFER,
+   };
+
+   /* 1. bo_offset=4 with 16-byte clear value at offset=0, size=64: logical
+    *    offset is 16-byte aligned, but GPU VA (va + 4) is only 4-byte aligned.
+    *    Must not dispatch libagx_fill_uint4 to a misaligned 16B VA; must fall
+    *    back to CPU u_default_clear_buffer() and write at bo_offset + offset.
+    */
+   struct pipe_resource *buf4 =
+      screen->resource_from_memobj(screen, &buf_templ, pmemobj, 4);
+   CHECK(buf4 != NULL);
+   CHECK(agx_resource(buf4)->bo_offset == 4);
+
+   const uint8_t pat16[16] = {
+      0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+      0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+   };
+   pctx->clear_buffer(pctx, buf4, 0, 64, pat16, sizeof(pat16));
+   CHECK(!(ctx->batch && agx_batch_is_active(ctx->batch)));
+   for (unsigned i = 0; i < 4; ++i)
+      CHECK(bo_map[i] == 0x55);
+   for (unsigned i = 0; i < 64; ++i)
+      CHECK(bo_map[4 + i] == pat16[i % 16]);
+   CHECK(bo_map[68] == 0x55);
+
+   /* 2. bo_offset=2 with 4-byte clear value at offset=0, size=12 and size=64:
+    *    GPU VA (va + 2) is neither 16-byte nor 4-byte aligned. Must fall back
+    *    to CPU instead of dispatching libagx_fill / libagx_fill_uint4.
+    */
+   memset(bo_map, 0x66, 256);
+   struct pipe_resource *buf2 =
+      screen->resource_from_memobj(screen, &buf_templ, pmemobj, 2);
+   CHECK(buf2 != NULL);
+   CHECK(agx_resource(buf2)->bo_offset == 2);
+
+   const uint8_t pat4[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+   pctx->clear_buffer(pctx, buf2, 0, 12, pat4, sizeof(pat4));
+   CHECK(!(ctx->batch && agx_batch_is_active(ctx->batch)));
+   CHECK(bo_map[0] == 0x66 && bo_map[1] == 0x66);
+   for (unsigned i = 0; i < 12; ++i)
+      CHECK(bo_map[2 + i] == pat4[i % 4]);
+   CHECK(bo_map[14] == 0x66);
+
+   memset(bo_map, 0x77, 256);
+   pctx->clear_buffer(pctx, buf2, 0, 64, pat4, sizeof(pat4));
+   CHECK(!(ctx->batch && agx_batch_is_active(ctx->batch)));
+   CHECK(bo_map[0] == 0x77 && bo_map[1] == 0x77);
+   for (unsigned i = 0; i < 64; ++i)
+      CHECK(bo_map[2 + i] == pat4[i % 4]);
+   CHECK(bo_map[66] == 0x77);
+
+   /* 3. bo_offset=4 + logical offset=12 -> GPU VA (va + 16) IS 16-byte aligned:
+    *    the GPU libagx_fill_uint4 fast path stays enabled when precompiled
+    *    kernels are launchable.
+    */
+   pctx->clear_buffer(pctx, buf4, 12, 64, pat16, sizeof(pat16));
+   CHECK(ctx->batch && agx_batch_is_active(ctx->batch));
+   pctx->flush(pctx, NULL, 0);
+
+   /* 4. size=0 must be a clean no-op without starting a batch or writing. */
+   memset(bo_map, 0x88, 64);
+   pctx->clear_buffer(pctx, buf4, 0, 0, pat4, sizeof(pat4));
+   CHECK(!(ctx->batch && agx_batch_is_active(ctx->batch)));
+   for (unsigned i = 0; i < 64; ++i)
+      CHECK(bo_map[i] == 0x88);
+
+   /* 5. Missing BO VA falls back cleanly without crashing in agx_map_gpu(). */
+   struct agx_resource *rsrc4 = agx_resource(buf4);
+   struct agx_va *saved_va = rsrc4->bo->va;
+   rsrc4->bo->va = NULL;
+   memset(bo_map, 0x99, 64);
+   pctx->clear_buffer(pctx, buf4, 12, 16, pat16, sizeof(pat16));
+   rsrc4->bo->va = saved_va;
+   CHECK(!(ctx->batch && agx_batch_is_active(ctx->batch)));
+   for (unsigned i = 0; i < 16; ++i)
+      CHECK(bo_map[16 + i] == pat16[i]);
+
+   pipe_resource_reference(&buf2, NULL);
+   pipe_resource_reference(&buf4, NULL);
+   CHECK(p_atomic_read(&memobj->bo->refcnt) == 1);
+   screen->memobj_destroy(screen, pmemobj);
+}
+
 int
 main(void)
 {
@@ -642,6 +744,7 @@ main(void)
    check_nonzero_offsets_and_mips(screen, pctx);
    check_combined_depth_stencil(screen);
    check_layered_depth_stencil(screen);
+   check_clear_buffer_bo_offset_alignment(screen, pctx);
 
    pctx->destroy(pctx);
    screen->destroy(screen);
