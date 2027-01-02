@@ -19490,8 +19490,21 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    bool has_render_store_drain = false;
    bool linked = false;
    for (unsigned i = 0; i < n; ++i) {
-      if (cmds[i]->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
-         has_render_store_drain = true;
+      if (!has_render_store_drain) {
+         if (likely(cmds[i]->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)) {
+            if (unlikely(cmds[i]->submit_flags &
+                         HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN))
+               has_render_store_drain = true;
+         } else {
+            list_for_each_entry(const struct hk_cs, cs,
+                                &cmds[i]->control_streams, node) {
+               if (unlikely(cs->drain_render_stores_after)) {
+                  has_render_store_drain = true;
+                  break;
+               }
+            }
+         }
+      }
       if (cmds[i]->render_pack.linked != 0 ||
           cmds[i]->render_pack.has_rebased_tables)
          linked = true;
@@ -22392,6 +22405,27 @@ hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
    return agg;
 }
 
+/* Effective submit_flags for the submission actually handed to queue_submit().
+ * When storage decompression wraps the submission, effective_submit splices
+ * finalized compute decompress command buffers and/or unfinalized intra-CB
+ * slices, so re-aggregate flags over effective_submit instead of blanketing to
+ * zero (which would suppress unordered-TS splitting, clear resolution,
+ * render-pack tail write-back, and compute submit packing). Clear
+ * HK_CMD_SUBMIT_HAS_PURE_TS_QRESET because a wrapped submission always carries
+ * spliced GPU decompress work and must not host-elide slices or split the
+ * submission tracked by queue->retire_submit. */
+uint32_t
+hk_effective_submit_flags(bool storage_wrapped,
+                          const struct vk_queue_submit *effective_submit,
+                          uint32_t orig_submit_flags)
+{
+   if (!storage_wrapped)
+      return orig_submit_flags;
+
+   return hk_submit_aggregate_flags(effective_submit, NULL) &
+          ~HK_CMD_SUBMIT_HAS_PURE_TS_QRESET;
+}
+
 static VkResult
 hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -22542,7 +22576,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       return prep_res;
    }
 
-   const uint32_t effective_submit_flags = !storage_wrapped ? submit_flags : 0;
+   const uint32_t effective_submit_flags =
+      hk_effective_submit_flags(storage_wrapped, effective_submit, submit_flags);
    const bool has_compute =
       queue->kick.watched &&
       ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)

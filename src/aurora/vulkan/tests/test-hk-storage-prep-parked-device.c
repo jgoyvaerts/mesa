@@ -12,8 +12,11 @@
  * flushing. Nothing on the way may wait for the queue to stop flushing: only
  * the same thread can do that.
  */
+#include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_query_pool.h"
 #include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "vk_drm_syncobj.h"
 #include "vk_semaphore.h"
 
@@ -193,7 +196,8 @@ record(const struct target *t)
 }
 
 static void
-submit(VkCommandBuffer cb, uint64_t done_value, bool wait)
+submit_cbs(const VkCommandBuffer *cbs, unsigned cb_count, uint64_t done_value,
+           bool wait)
 {
    const VkSemaphoreSubmitInfo wait_info = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -207,20 +211,97 @@ submit(VkCommandBuffer cb, uint64_t done_value, bool wait)
       .value = done_value,
       .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
    };
-   const VkCommandBufferSubmitInfo cb_info = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-      .commandBuffer = cb,
-   };
+   VkCommandBufferSubmitInfo cb_infos[4];
+   CHECK(cb_count <= ARRAY_SIZE(cb_infos));
+   for (unsigned i = 0; i < cb_count; ++i) {
+      cb_infos[i] = (VkCommandBufferSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+         .commandBuffer = cbs[i],
+      };
+   }
    const VkSubmitInfo2 info = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
       .waitSemaphoreInfoCount = wait,
       .pWaitSemaphoreInfos = &wait_info,
-      .commandBufferInfoCount = 1,
-      .pCommandBufferInfos = &cb_info,
+      .commandBufferInfoCount = cb_count,
+      .pCommandBufferInfos = cb_infos,
       .signalSemaphoreInfoCount = 1,
       .pSignalSemaphoreInfos = &signal_info,
    };
    CHECK(PROC(QueueSubmit2)(queues[0], 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+}
+
+static void
+submit(VkCommandBuffer cb, uint64_t done_value, bool wait)
+{
+   submit_cbs(&cb, 1, done_value, wait);
+}
+
+static VkCommandBuffer
+record_draw(const struct target *t)
+{
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb;
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea.extent = {SIZE, SIZE},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &info);
+   const VkClearAttachment clear_att = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .colorAttachment = 0,
+      .clearValue.color.float32 = {1.0f, 0.0f, 0.0f, 1.0f},
+   };
+   const VkClearRect clear_rect = {
+      .rect = {{0, 0}, {SIZE / 2, SIZE / 2}},
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   PROC(CmdClearAttachments)(cb, 1, &clear_att, 1, &clear_rect);
+   PROC(CmdEndRendering)(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   return cb;
+}
+
+static VkCommandBuffer
+record_pure_ts_qreset(VkQueryPool qpool)
+{
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cb;
+   CHECK(PROC(AllocateCommandBuffers)(device, &alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+   PROC(CmdResetQueryPool)(cb, qpool, 0, 4);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   return cb;
 }
 
 static unsigned
@@ -338,8 +419,63 @@ main(void)
    CHECK(p_atomic_read(&queue->vk.submit.deferred_count) == 0);
    CHECK(passes() == 3);
    CHECK(recordings() == 1);
+   CHECK(PROC(QueueWaitIdle)(queues[0]) == VK_SUCCESS);
+
+   /* End-to-end regression check for storage-wrapped effective_submit_flags:
+    * 1) HAS_VDM must be preserved so hk_render_pack_runs() restores a stale
+    *    render_pack.linked tail back to terminate (0). */
+   struct target tail_target = create_target();
+   VkCommandBuffer tail_cb = record_draw(&tail_target);
+   struct hk_cmd_buffer *hk_tail = hk_cmd_buffer_from_handle(tail_cb);
+   CHECK(hk_tail->submit_flags & HK_CMD_SUBMIT_HAS_VDM);
+   CHECK(hk_tail->render_pack.terminate != NULL);
+   CHECK(hk_render_pack_write_tail(dev->dev.chip, &hk_tail->render_pack,
+                                   UINT64_C(0x100000)));
+   CHECK(hk_tail->render_pack.linked == UINT64_C(0x100000));
+   submit(tail_cb, 4, false);
+   CHECK(passes() == 4);
+   CHECK(hk_tail->render_pack.linked == 0);
+   CHECK(PROC(QueueWaitIdle)(queues[0]) == VK_SUCCESS);
+
+   /* 2) Negative check: a pure timestamp query reset CB alone IS host-elided
+    *    (positive control proving host qreset is active), whereas the same CB
+    *    paired with a storage-wrapped CB must NOT be host-elided
+    *    (HAS_PURE_TS_QRESET cleared on storage-wrapped submits). */
+   const VkQueryPoolCreateInfo qp_info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 4,
+   };
+   VkQueryPool qpool;
+   CHECK(PROC(CreateQueryPool)(device, &qp_info, NULL, &qpool) == VK_SUCCESS);
+   VkCommandBuffer qreset_cb = record_pure_ts_qreset(qpool);
+   struct hk_cmd_buffer *hk_qreset = hk_cmd_buffer_from_handle(qreset_cb);
+   CHECK(hk_qreset->submit_flags & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET);
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
+   CHECK(dev->host_qreset_enabled && dev->query_stamps.ready &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
+   dev->host_qreset_stats = true;
+   const uint64_t elided_before =
+      p_atomic_read(&dev->host_qreset_counters.elided_cbs);
+   submit(qreset_cb, 5, false);
+   CHECK(passes() == 4);
+   CHECK(p_atomic_read(&dev->host_qreset_counters.elided_cbs) ==
+         elided_before + 1);
+   CHECK(PROC(QueueWaitIdle)(queues[0]) == VK_SUCCESS);
+
+   struct target qreset_target = create_target();
+   VkCommandBuffer wrapped_pair[2] = {qreset_cb, record(&qreset_target)};
+   submit_cbs(wrapped_pair, 2, 6, false);
+   CHECK(passes() == 5);
+   CHECK(p_atomic_read(&dev->host_qreset_counters.elided_cbs) ==
+         elided_before + 1);
+   CHECK(PROC(QueueWaitIdle)(queues[0]) == VK_SUCCESS);
 
    CHECK(PROC(DeviceWaitIdle)(device) == VK_SUCCESS);
+   PROC(DestroyQueryPool)(device, qpool, NULL);
+   destroy_target(&qreset_target);
+   destroy_target(&tail_target);
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       destroy_target(&targets[i]);
    PROC(DestroySemaphore)(device, gate, NULL);

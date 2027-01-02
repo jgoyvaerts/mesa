@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_query_pool.h"
 #include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "hk_sync.h"
 #include "vk_sync.h"
 
@@ -584,10 +586,283 @@ test_queue_trim_scratch(void)
    free(q);
 }
 
+static void
+test_effective_submit_flags_storage_wrapped(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *prep_cb = calloc(1, sizeof(*prep_cb));
+   struct hk_cmd_buffer *vdm_rich_cb = calloc(1, sizeof(*vdm_rich_cb));
+   struct hk_cmd_buffer *lead_cb = calloc(1, sizeof(*lead_cb));
+   struct hk_cmd_buffer *cdm_atomic_cb = calloc(1, sizeof(*cdm_atomic_cb));
+   struct hk_cmd_buffer *qreset_cb = calloc(1, sizeof(*qreset_cb));
+   struct hk_cmd_buffer *slice0 = calloc(1, sizeof(*slice0));
+   struct hk_cmd_buffer *slice1 = calloc(1, sizeof(*slice1));
+   assert(dev && prep_cb && vdm_rich_cb && lead_cb && cdm_atomic_cb &&
+          qreset_cb && slice0 && slice1);
+
+   /* Finalized storage-decomp prep CB: pure CDM (VALID | HAS_COMPUTE). */
+   struct hk_cs prep_cs = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   init_cmd(prep_cb, dev);
+   list_addtail(&prep_cs.node, &prep_cb->control_streams);
+   hk_cmd_buffer_finalize_submit_flags(prep_cb);
+   assert(prep_cb->submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE));
+
+   /* Finalized graphics CB with VDM + zclear + cclear + unordered_ts +
+    * rt_replay + render_store_drain + sim_sparse_sites (no CDM). */
+   struct hk_cclear_pass dummy_cclear = {0};
+   struct hk_cs vdm_cs = {
+      .type = HK_CS_VDM,
+      .drain_render_stores_after = true,
+      .stats = {.cmds = 1},
+   };
+   init_cmd(vdm_rich_cb, dev);
+   list_addtail(&vdm_cs.node, &vdm_rich_cb->control_streams);
+   vdm_rich_cb->zclear.has_passes = true;
+   vdm_rich_cb->cclear.passes = &dummy_cclear;
+   vdm_rich_cb->sync.has_unordered_start_ts = true;
+   vdm_rich_cb->has_rt_stack_replay = true;
+   vdm_rich_cb->sparse_sites.size = sizeof(struct hk_sparse_site);
+   vdm_rich_cb->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   hk_cmd_buffer_finalize_submit_flags(vdm_rich_cb);
+   const uint32_t expected_rich =
+      HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+      HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_CCLEAR |
+      HK_CMD_SUBMIT_HAS_UNORDERED_TS | HK_CMD_SUBMIT_HAS_RT_REPLAY |
+      HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN | HK_CMD_SUBMIT_HAS_SPARSE_SITES |
+      HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES;
+   assert(vdm_rich_cb->submit_flags == expected_rich);
+   assert(!(vdm_rich_cb->submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE));
+
+   /* Finalized graphics CB with deferred leading timestamp (mutually exclusive
+    * with has_unordered_start_ts on a single CB). */
+   struct hk_cs lead_cs = {
+      .type = HK_CS_VDM,
+      .stats = {.cmds = HK_SYNC_LEAD_TS_DETACH_DRAWS},
+      .sync = {.seq = 3, .lead_ts_defer = true},
+      .timestamp = {.vtx_end = {.handle = 1}},
+   };
+   init_cmd(lead_cb, dev);
+   list_addtail(&lead_cs.node, &lead_cb->control_streams);
+   hk_cmd_buffer_finalize_submit_flags(lead_cb);
+   assert(lead_cb->submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_LEAD_TS));
+
+   /* Finalized CDM CB with global atomics. */
+   struct hk_cs atomic_cs = {
+      .type = HK_CS_CDM,
+      .uses_global_atomics = true,
+      .stats = {.cmds = 1},
+   };
+   init_cmd(cdm_atomic_cb, dev);
+   list_addtail(&atomic_cs.node, &cdm_atomic_cb->control_streams);
+   hk_cmd_buffer_finalize_submit_flags(cdm_atomic_cb);
+   assert(cdm_atomic_cb->submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
+           HK_CMD_SUBMIT_HAS_CDM_ATOMICS));
+
+   /* Finalized pure timestamp query reset CB. */
+   uint64_t qpool_mem[4] = {0};
+   struct agx_bo qpool_bo = {
+      ._map = qpool_mem,
+      .size = sizeof(qpool_mem),
+   };
+   struct hk_query_pool qpool = {
+      .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+      .bo = &qpool_bo,
+      .bo_map = qpool_mem,
+      .handle = 1,
+      .query_start = 0,
+      .query_stride = sizeof(uint64_t),
+   };
+   struct hk_ts_query_reset qreset = {
+      .pool = &qpool,
+      .first_query = 0,
+      .query_count = 1,
+   };
+   struct hk_cs qreset_cs = {
+      .type = HK_CS_CDM,
+      .sync = {.kind = HK_SYNC_QRESET},
+      .query_access = true,
+      .stats = {.cmds = 1, .query_reset_dispatches = 1},
+      .ts_qresets = {.data = &qreset, .size = sizeof(qreset)},
+   };
+   init_cmd(qreset_cb, dev);
+   list_addtail(&qreset_cs.node, &qreset_cb->control_streams);
+   hk_cmd_buffer_finalize_submit_flags(qreset_cb);
+   assert(qreset_cb->submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
+           HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   /* Unwrapped submissions return orig_submit_flags verbatim, including
+    * HAS_PURE_TS_QRESET when present. */
+   struct vk_command_buffer *unwrapped_list[1] = {&qreset_cb->vk};
+   struct vk_queue_submit unwrapped_sub = {
+      .command_buffer_count = 1,
+      .command_buffers = unwrapped_list,
+   };
+   assert(hk_effective_submit_flags(false, &unwrapped_sub,
+                                    qreset_cb->submit_flags) ==
+          qreset_cb->submit_flags);
+
+   /* Positive: finalized pre-prep storage-wrapped submit preserves every
+    * original classification bit (including VDM, zclear, cclear, unordered TS,
+    * lead TS, RT replay, render-store drain, sim sparse sites) and adds
+    * HAS_COMPUTE from the spliced decompress CDM CB. */
+   struct vk_command_buffer *wrapped_rich_list[3] = {
+      &prep_cb->vk, &vdm_rich_cb->vk, &lead_cb->vk};
+   struct vk_queue_submit wrapped_rich_sub = {
+      .command_buffer_count = 3,
+      .command_buffers = wrapped_rich_list,
+   };
+   uint32_t eff = hk_effective_submit_flags(
+      true, &wrapped_rich_sub, expected_rich | HK_CMD_SUBMIT_HAS_LEAD_TS);
+   assert(eff == (expected_rich | HK_CMD_SUBMIT_HAS_LEAD_TS |
+                  HK_CMD_SUBMIT_HAS_COMPUTE));
+   assert(!(eff & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   /* Positive: CDM atomics survive storage wrapping too. */
+   struct vk_command_buffer *wrapped_atomic_list[2] = {&prep_cb->vk,
+                                                       &cdm_atomic_cb->vk};
+   struct vk_queue_submit wrapped_atomic_sub = {
+      .command_buffer_count = 2,
+      .command_buffers = wrapped_atomic_list,
+   };
+   eff = hk_effective_submit_flags(true, &wrapped_atomic_sub,
+                                   cdm_atomic_cb->submit_flags);
+   assert(eff == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
+                  HK_CMD_SUBMIT_HAS_CDM_ATOMICS));
+
+   /* Negative: storage-wrapped submit containing a pure TS qreset CB (either
+    * before or after the spliced decompress CDM CB) MUST NOT retain
+    * HAS_PURE_TS_QRESET. */
+   struct vk_command_buffer *wrapped_qr_pre[2] = {&prep_cb->vk, &qreset_cb->vk};
+   struct vk_queue_submit sub_qr_pre = {
+      .command_buffer_count = 2,
+      .command_buffers = wrapped_qr_pre,
+   };
+   eff = hk_effective_submit_flags(true, &sub_qr_pre, qreset_cb->submit_flags);
+   assert(eff == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE));
+   assert(!(eff & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   struct vk_command_buffer *wrapped_qr_post[2] = {&qreset_cb->vk,
+                                                   &prep_cb->vk};
+   struct vk_queue_submit sub_qr_post = {
+      .command_buffer_count = 2,
+      .command_buffers = wrapped_qr_post,
+   };
+   eff = hk_effective_submit_flags(true, &sub_qr_post, qreset_cb->submit_flags);
+   assert(eff == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE));
+   assert(!(eff & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   /* Negative: intra-CB sliced (unfinalized, submit_flags == 0) wrapped submit
+    * leaves FLAGS_VALID clear, conservatively enables all slow-path flags
+    * (unordered TS, zclear, cclear, VDM, compute, etc.), and still keeps
+    * HAS_PURE_TS_QRESET cleared so slices are never host-elided. */
+   init_cmd(slice0, dev);
+   init_cmd(slice1, dev);
+   struct vk_command_buffer *sliced_list[3] = {&slice0->vk, &prep_cb->vk,
+                                               &slice1->vk};
+   struct vk_queue_submit sliced_sub = {
+      .command_buffer_count = 3,
+      .command_buffers = sliced_list,
+   };
+   eff = hk_effective_submit_flags(true, &sliced_sub, expected_rich);
+   assert(!(eff & HK_CMD_SUBMIT_FLAGS_VALID));
+   assert(eff ==
+          (HK_CMD_SUBMIT_ALL_SLOW_MASK & ~HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+   assert(!(eff & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   free(slice1);
+   free(slice0);
+   free(qreset_cb);
+   free(cdm_atomic_cb);
+   free(lead_cb);
+   free(vdm_rich_cb);
+   free(prep_cb);
+   free(dev);
+}
+
+static void
+test_render_pack_runs_unfinalized_drain_fallback(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   struct hk_cmd_buffer *cb0 = calloc(1, sizeof(*cb0));
+   struct hk_cmd_buffer *cb1 = calloc(1, sizeof(*cb1));
+   assert(dev && queue && cb0 && cb1);
+
+   dev->dev.chip = AGX_CHIP_G17S;
+
+   /* cb0 is a finalized VDM CB without drain_render_stores_after. */
+   struct hk_cs cs0 = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+   init_cmd(cb0, dev);
+   list_addtail(&cs0.node, &cb0->control_streams);
+   hk_cmd_buffer_finalize_submit_flags(cb0);
+   assert(cb0->submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
+   /* cb1 is unfinalized (FLAGS_VALID clear, e.g. an intra-CB slice or
+    * synthetic CB) and carries a stream with drain_render_stores_after. */
+   struct hk_cs cs1 = {
+      .type = HK_CS_VDM,
+      .drain_render_stores_after = true,
+      .stats = {.cmds = 1},
+   };
+   init_cmd(cb1, dev);
+   list_addtail(&cs1.node, &cb1->control_streams);
+   assert(!(cb1->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID));
+
+   struct vk_command_buffer *cbs[2] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit sub = {
+      .command_buffer_count = 2,
+      .command_buffers = cbs,
+   };
+   struct vk_queue_submit eff = {0};
+
+   /* Negative: unfinalized cb1's drain_render_stores_after must be detected by
+    * the !FLAGS_VALID fallback, disabling render-pack before allocating
+    * packing scratch. */
+   assert(!hk_render_pack_runs(dev, queue, &sub, &eff));
+   assert(queue->rpack.targets.data == NULL);
+   assert(queue->rpack.runs.data == NULL);
+
+   /* Negative + tail write-back: even when unfinalized drain disables packing,
+    * a stale render_pack.linked tail on cb0 must still be restored to 0. */
+   uint8_t term_buf[64] = {0};
+   cb0->render_pack.terminate = term_buf;
+   assert(hk_render_pack_write_tail(dev->dev.chip, &cb0->render_pack,
+                                    UINT64_C(0x100000)));
+   assert(cb0->render_pack.linked == UINT64_C(0x100000));
+   assert(!hk_render_pack_runs(dev, queue, &sub, &eff));
+   assert(queue->rpack.targets.data == NULL);
+   assert(queue->rpack.runs.data == NULL);
+   assert(cb0->render_pack.linked == 0);
+
+   /* Positive control: once cs1.drain_render_stores_after is cleared on the
+    * same unfinalized CB, render-pack is enabled and allocates packing
+    * scratch, proving only the !FLAGS_VALID drain fallback suppressed it. */
+   cs1.drain_render_stores_after = false;
+   (void)hk_render_pack_runs(dev, queue, &sub, &eff);
+   assert(queue->rpack.targets.data != NULL);
+   assert(queue->rpack.runs.data != NULL);
+
+   util_dynarray_fini(&queue->rpack.targets);
+   util_dynarray_fini(&queue->rpack.runs);
+   util_dynarray_fini(&queue->rpack.table_rebases);
+   free(cb1);
+   free(cb0);
+   free(queue);
+   free(dev);
+}
+
 int
 main(void)
 {
    test_submit_flags();
+   test_effective_submit_flags_storage_wrapped();
+   test_render_pack_runs_unfinalized_drain_fallback();
    test_wait_dedup_equivalence();
    test_recent_conflict_bloom_parity();
    test_queue_trim_scratch();
