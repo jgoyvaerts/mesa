@@ -1095,6 +1095,11 @@ hk_dead_clear_plane_init_color(const struct hk_device *dev,
       .alias_gen = alias_gen,
       .value.color = texel,
    };
+   if (image->plane_count > 0 && image->plane_count <= ARRAY_SIZE(out->plane_vas)) {
+      out->plane_va_count = image->plane_count;
+      for (uint8_t i = 0; i < image->plane_count; ++i)
+         out->plane_vas[i] = image->planes[i].addr;
+   }
    return true;
 }
 
@@ -1167,6 +1172,11 @@ hk_dead_clear_plane_init_zs(const struct hk_device *dev,
       .alias_gen = alias_gen,
       .value.zs_word = zs_word,
    };
+   if (image->plane_count > 0 && image->plane_count <= ARRAY_SIZE(out->plane_vas)) {
+      out->plane_va_count = image->plane_count;
+      for (uint8_t i = 0; i < image->plane_count; ++i)
+         out->plane_vas[i] = image->planes[i].addr;
+   }
    return true;
 }
 

@@ -316,9 +316,16 @@ struct hk_device {
     * exact ALIAS_BIT image blooms conservatively degrade to UINT64_MAX on late
     * aliasing. */
    uint64_t image_va_alias_gen;
+   /* Monotonic atomic counter incremented only on buffer-vs-image VA aliasing
+    * events (overlapping buffer/image bind, memory-wide buffer alias poison,
+    * or binding a buffer onto memory that previously destroyed a tracked image).
+    * Unrelated vkDestroyImage() bumps image_va_alias_gen without bumping this
+    * counter, allowing pure-buffer compute streams (zero image accesses) to
+    * keep exact optimal-render disjointness proofs. */
+   uint64_t buf_img_va_alias_gen;
 
    /* Monotonic non-zero allocation ID counter for hk_descriptor_set::alloc_id
-    * so submit-time UAB compute image resolution detects freed or reset/reused
+    * so submit-time deferred UAB resolution detects freed or reset/reused
     * descriptor sets even when pool recycling reuses the struct address. */
    uint64_t next_desc_set_alloc_id;
 

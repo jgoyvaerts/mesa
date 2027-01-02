@@ -3143,6 +3143,198 @@ test_select_multilayer_z16_shadow_cascades(void)
    }
 }
 
+/* Verify dead-clear plane-VA disambiguation when a UAB compute image collides
+ * on the exact same hk_sync_image_bloom() bucket as a cleared attachment:
+ *   - Positive: distinct plane VAs allow dead-clear stripping despite Bloom
+ *     bucket collision.
+ *   - Negative: true VA match, incomplete VA list, non-UAB base Bloom hit, or
+ *     in-flight writer / mismatched alloc_id all fail closed. */
+static void
+test_select_uab_dead_clear_plane_va_disambiguation(void)
+{
+   enum {
+      MODE_POS_COLLIDE_VA_DISJOINT = 0,
+      MODE_NEG_VA_MATCH,
+      MODE_NEG_VA_INCOMPLETE,
+      MODE_NEG_BASE_BLOOM_HIT,
+      MODE_NEG_ACTIVE_WRITER,
+      MODE_NEG_ALLOC_MISMATCH,
+      MODE_COUNT,
+   };
+
+   struct test_va_disambig_fixture {
+      struct hk_device dev;
+      struct hk_device_memory mem;
+      struct agx_bo bo;
+      struct agx_va va;
+      struct agx_aurora_v2_state aurora_v2;
+      struct hk_image img_clear, img_uab, img_zs;
+      struct hk_image_view view_clear, view_uab;
+      struct hk_descriptor_set_layout uab_layout;
+      struct hk_descriptor_set uab_set;
+      struct hk_cmd_buffer cb;
+      struct hk_cs prod_cs, comp_cs, cons_cs;
+      union test_dead_clear_storage dc_storage;
+      struct hk_cclear_pass pass_cons;
+      struct hk_bg_eot progs_cons[3];
+   };
+
+   const uint32_t w = 512, h = 512;
+   const uint64_t base_va = UINT64_C(0x100000000);
+   const uint64_t hit_bloom = hk_sync_image_bloom(base_va);
+   uint64_t collide_off = 0;
+   for (uint64_t off = UINT64_C(0x2000000); off < UINT64_C(0x18000000);
+        off += UINT64_C(0x10000)) {
+      if (hk_sync_image_bloom(base_va + off) == hit_bloom) {
+         collide_off = off;
+         break;
+      }
+   }
+   assert(collide_off != 0);
+
+   struct test_va_disambig_fixture *fx = calloc(1, sizeof(*fx));
+   assert(fx != NULL);
+
+   for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+      memset(fx, 0, sizeof(*fx));
+      init_dev(&fx->dev, AGX_CHIP_G16G, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      fx->aurora_v2.info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+      fx->dev.dev.aurora_v2 = &fx->aurora_v2;
+      init_mem(&fx->mem, &fx->bo, &fx->va, base_va, UINT64_C(0x20000000));
+
+      init_color_image(&fx->img_clear, &fx->view_clear, &fx->mem, 0, w, h, 1,
+                       1, false);
+      init_color_image(&fx->img_uab, &fx->view_uab, &fx->mem, collide_off, w,
+                       h, 1, 1, false);
+      assert(fx->img_clear.planes[0].addr != fx->img_uab.planes[0].addr);
+      assert(hk_image_att_bloom(&fx->img_clear.vk) == hit_bloom);
+      assert(hk_image_att_bloom(&fx->img_uab.vk) == hit_bloom);
+
+      /* Also verify ZS init populates plane_vas cleanly. */
+      init_z16_array_image(&fx->img_zs, &fx->mem, UINT64_C(0x18000000), w, h,
+                           1, false);
+      struct hk_dead_clear_plane zs_plane;
+      const VkClearDepthStencilValue ds_val = {.depth = 1.0f, .stencil = 0};
+      assert(hk_dead_clear_plane_init_zs(&fx->dev, &fx->img_zs,
+                                         VK_IMAGE_ASPECT_DEPTH_BIT, 0, &ds_val,
+                                         fx->dev.image_va_alias_gen, false,
+                                         &zs_plane));
+      assert(zs_plane.plane_va_count == 1 &&
+             zs_plane.plane_vas[0] == fx->img_zs.planes[0].addr);
+
+      const VkClearColorValue c0 = {.uint32 = {1, 2, 3, 4}};
+      fx->uab_layout.has_update_after_bind = true;
+      fx->uab_layout.has_uab_cs_images = true;
+      fx->uab_set.layout = &fx->uab_layout;
+      fx->uab_set.alloc_id = 91;
+      fx->uab_set.uab_cs_img_gen = 4;
+
+      init_cmd(&fx->cb, &fx->dev);
+      init_vdm_cs(&fx->cb, &fx->prod_cs, 1, HK_SYNC_GFX, w, h);
+      fx->prod_cs.sync.att_bloom = hit_bloom;
+      struct hk_dead_clear_plane plane;
+      assert(hk_dead_clear_plane_init_color(&fx->dev, &fx->img_clear, 0,
+                                            PIPE_FORMAT_R32_UINT, &c0,
+                                            fx->dev.image_va_alias_gen, true,
+                                            &plane));
+      assert(plane.plane_va_count == 1 &&
+             plane.plane_vas[0] == fx->img_clear.planes[0].addr);
+      plane.uab_layout_hidden = true;
+      add_vdm_att(&fx->prod_cs, plane.lo, plane.hi);
+      fx->prod_cs.dead_clear =
+         make_dead_clear_info(&fx->dc_storage, &fx->cb, &fx->prod_cs, &plane,
+                              1);
+      fx->cb.cclear.dead_clears = fx->prod_cs.dead_clear;
+
+      hk_cclear_fills_begin(&fx->cb);
+      hk_cclear_note_clear_layer_sync(&fx->cb, &fx->img_clear, 0,
+                                      PIPE_FORMAT_R32_UINT, &c0, false, true,
+                                      0, false, fx->dev.image_va_alias_gen,
+                                      true);
+      hk_cclear_fills_end(&fx->cb);
+
+      VkImageMemoryBarrier2 ro_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&fx->img_clear),
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      VkDependencyInfo ro_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ro_bar,
+      };
+      hk_cclear_note_barrier(&fx->cb, &ro_dep);
+
+      init_cdm_cs(&fx->cb, &fx->comp_cs, 2, HK_SYNC_COMPUTE);
+      fx->comp_cs.stats.cmds = 1;
+      fx->comp_cs.sync.cdm_img_access_cmds = 1;
+      fx->comp_cs.sync.cdm_img_access_bloom = UINT64_MAX;
+      fx->comp_cs.sync.cdm_access_uab_base_bloom =
+         (mode == MODE_NEG_BASE_BLOOM_HIT) ? hit_bloom : 0;
+      assert(hk_sync_uab_set_list_add(
+         &fx->comp_cs.sync.cdm_access_uab_img_sets, &fx->uab_set,
+         fx->uab_set.alloc_id));
+
+      init_vdm_cs(&fx->cb, &fx->cons_cs, 3, HK_SYNC_GFX, w, h);
+      fx->cons_cs.stats.cmds = 2;
+      fx->cons_cs.g17p_primitive_bound = 4;
+      fx->cons_cs.eot_stored_mask = 0x1;
+      fx->cons_cs.eot_full_stored_mask = 0x1;
+      fx->cons_cs.sync.att_bloom = hit_bloom;
+      fx->cons_cs.m5_read_img_view_bloom = UINT64_MAX;
+      fx->cons_cs.sync.read_img_bloom = UINT64_MAX;
+      add_vdm_att(&fx->cons_cs, plane.lo, plane.hi);
+      struct hk_image_view *vs[1] = {&fx->view_clear};
+      const uint8_t rts[1] = {0};
+      setup_consumer_cclear(&fx->cb, &fx->cons_cs, &fx->pass_cons,
+                            fx->progs_cons, 1, vs, rts, w, h);
+
+      /* Populate UAB compute image bloom + exact plane VA after record. */
+      __atomic_store_n(&fx->uab_set.uab_cs_img_bloom, hit_bloom,
+                       __ATOMIC_SEQ_CST);
+      fx->uab_set.uab_cs_img_vas.va[0] =
+         (mode == MODE_NEG_VA_MATCH) ? fx->img_clear.planes[0].addr
+                                     : fx->img_uab.planes[0].addr;
+      fx->uab_set.uab_cs_img_vas.incomplete = (mode == MODE_NEG_VA_INCOMPLETE);
+      if (mode == MODE_NEG_ACTIVE_WRITER)
+         fx->uab_set.uab_cs_img_writers = 1;
+      if (mode == MODE_NEG_ALLOC_MISMATCH)
+         fx->uab_set.alloc_id = 92;
+
+      const bool va_disjoint = hk_sync_cdm_uab_access_disjoint_from_plane_vas(
+         &fx->comp_cs, plane.plane_vas, plane.plane_va_count, plane.att_bloom,
+         hit_bloom);
+      assert(va_disjoint == (mode == MODE_POS_COLLIDE_VA_DISJOINT));
+
+      struct vk_command_buffer *vk_cbs[1] = {&fx->cb.vk};
+      hk_cclear_resolve(vk_cbs, 1, true);
+      assert(fx->pass_cons.chosen != NULL && fx->pass_cons.chosen_rts == 0x1);
+
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = vk_cbs,
+      };
+      bool strip[3] = {0}, pet[3] = {0};
+      const unsigned n = hk_queue_select_dead_clear_vdms(
+         &fx->dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 3, strip, pet);
+      if (mode == MODE_POS_COLLIDE_VA_DISJOINT) {
+         assert(n == 1 && strip[0] && !strip[1] && pet[2]);
+      } else {
+         assert(n == 0 && !strip[0] && !strip[1] && !strip[2]);
+      }
+   }
+   free(fx);
+}
+
 int
 main(void)
 {
@@ -3157,6 +3349,7 @@ main(void)
    test_general_cdm_unknown_and_waw_hazards();
    test_select_uab_layout_hidden_dead_clear();
    test_select_multilayer_z16_shadow_cascades();
+   test_select_uab_dead_clear_plane_va_disambiguation();
    printf("test-hk-dead-clear-vdm: PASS\n");
    return 0;
 }

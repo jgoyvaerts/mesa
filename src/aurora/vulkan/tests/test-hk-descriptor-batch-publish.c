@@ -4102,6 +4102,792 @@ test_fused_array_metadata_and_copy_batch(void)
    assert(mset.gfx_img_view_bloom == expected_bloom9);
    vk_object_base_finish(&mset.base);
 
+   /* Late sampled and storage updates publish a monotonic vertex union,
+    * including bindings that share a set with late descriptors. */
+   const VkDescriptorBindingFlags late_flags[] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo late_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(late_flags),
+      .pBindingFlags = late_flags,
+   };
+   VkDescriptorSetLayoutBinding late_bindings[] = {meta_bindings[0], meta_bindings[1]};
+   late_bindings[1].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+   struct hk_descriptor_set_layout *late_layout = create_layout(
+      e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      late_bindings, ARRAY_SIZE(late_flags), &late_info);
+   assert(late_layout->has_uab_vs_images);
+   assert(late_layout->has_uab_cs_images);
+   assert(!late_layout->has_uab_cs_storage_update_unused);
+
+   /* VUID-03047: pool flag without per-binding UAB flags must not mark image
+    * bindings as UAB. */
+   struct hk_descriptor_set_layout *pool_only_layout = create_layout(
+      e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      late_bindings, ARRAY_SIZE(late_flags), NULL);
+   assert(pool_only_layout->has_update_after_bind);
+   assert(!pool_only_layout->has_uab_vs_images);
+   assert(!pool_only_layout->has_uab_gfx_images);
+   assert(!pool_only_layout->has_uab_cs_images);
+   assert(!pool_only_layout->has_uab_cs_storage_update_unused);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &pool_only_layout->vk);
+
+   struct hk_descriptor_set late_set;
+   const uint32_t late_size = late_layout->non_variable_descriptor_buffer_size;
+   uint8_t *late_buf = calloc(1, late_size);
+   assert(late_buf);
+   init_set(&late_set, late_layout, late_buf, late_size);
+   late_set.base.device = &e->dev.vk;
+   VkWriteDescriptorSet late_write = w_bloom8;
+   late_write.dstSet = hk_descriptor_set_to_handle(&late_set);
+   hk_UpdateDescriptorSets(dev, 1, &late_write, 0, NULL);
+   assert(late_set.vs_img_bloom == expected_bloom8);
+   assert(late_set.uab_vs_img_gen == 2 && !late_set.uab_vs_img_writers);
+   VkDescriptorImageInfo late_storage = ninth_info;
+   late_storage.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   late_write.dstBinding = 1;
+   late_write.descriptorCount = 1;
+   late_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+   late_write.pImageInfo = &late_storage;
+   hk_UpdateDescriptorSets(dev, 1, &late_write, 0, NULL);
+   assert(late_set.vs_img_bloom == expected_bloom9 && !late_set.vs_img_unsafe);
+   assert(late_set.uab_vs_img_gen == 4 && !late_set.uab_vs_img_writers);
+   assert(late_set.uab_cs_storage_img_gen == 2 &&
+          !late_set.uab_cs_storage_img_writers);
+   assert(!late_set.uab_vs_img_vas.incomplete);
+   assert(late_set.uab_vs_img_vas.va[8] == imgs[8].planes[0].addr);
+   assert(!late_set.uab_vs_img_vas.va[9]);
+   assert(!late_set.uab_cs_storage_img_vas.incomplete);
+   assert(late_set.uab_cs_storage_img_vas.va[0] == imgs[8].planes[0].addr);
+   assert(!late_set.uab_cs_storage_img_vas.va[1]);
+
+   /* Self-copy (src == dst) within a CS storage binding must preserve
+    * uab_cs_storage_img_bloom without spuriously poisoning unsafe, while
+    * marking uab_cs_storage_img_vas.incomplete and bumping gen. */
+   const uint64_t expected_cs_bloom =
+      hk_sync_image_bloom(imgs[8].planes[0].addr);
+   assert(late_set.uab_cs_storage_img_bloom == expected_cs_bloom);
+   const VkCopyDescriptorSet cs_self_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&late_set),
+      .srcBinding = 1,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(&late_set),
+      .dstBinding = 1,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &cs_self_copy);
+   assert(!late_set.uab_cs_storage_img_unsafe);
+   assert(late_set.uab_cs_storage_img_bloom == expected_cs_bloom);
+   assert(late_set.uab_cs_storage_img_vas.incomplete);
+   assert(late_set.uab_cs_storage_img_gen == 4 &&
+          !late_set.uab_cs_storage_img_writers);
+
+   const VkCopyDescriptorSet late_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&late_set),
+      .dstSet = hk_descriptor_set_to_handle(&late_set),
+      .dstArrayElement = 10,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &late_copy);
+   assert(late_set.uab_vs_img_vas.incomplete);
+   assert(late_set.vs_img_unsafe);
+   vk_object_base_finish(&late_set.base);
+
+   /* Cross-binding copy starting in a non-compute/non-storage binding (binding 0,
+    * count 12) and spilling into the CS storage binding (binding 1) must fail
+    * closed and poison both uab_cs_storage_img_unsafe and
+    * uab_cs_storage_img_vas.incomplete. */
+   struct hk_descriptor_set late_set2;
+   memset(late_buf, 0, late_size);
+   init_set(&late_set2, late_layout, late_buf, late_size);
+   late_set2.base.device = &e->dev.vk;
+   VkWriteDescriptorSet late_storage_w2 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&late_set2),
+      .dstBinding = 1,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = &late_storage,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &late_storage_w2, 0, NULL);
+   assert(!late_set2.cs_storage_img_unsafe);
+   assert(!late_set2.uab_cs_storage_img_unsafe);
+   assert(!late_set2.uab_cs_storage_img_vas.incomplete);
+   assert(late_set2.uab_cs_storage_img_gen == 2 &&
+          !late_set2.uab_cs_storage_img_writers);
+   const VkCopyDescriptorSet span_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&late_set2),
+      .srcBinding = 0,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(&late_set2),
+      .dstBinding = 0,
+      .dstArrayElement = 11,
+      .descriptorCount = 2,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &span_copy);
+   assert(late_set2.cs_storage_img_unsafe);
+   assert(late_set2.uab_cs_storage_img_unsafe);
+   assert(late_set2.uab_cs_storage_img_vas.incomplete);
+   assert(late_set2.uab_cs_storage_img_gen == 4 &&
+          !late_set2.uab_cs_storage_img_writers);
+   vk_object_base_finish(&late_set2.base);
+
+   /* note_uab_image() overflow (>16 unique plane VAs) marks vas.incomplete
+    * without invalidating the coarser uab_cs_storage_img_bloom. */
+   struct hk_descriptor_set late_set3;
+   memset(late_buf, 0, late_size);
+   init_set(&late_set3, late_layout, late_buf, late_size);
+   late_set3.base.device = &e->dev.vk;
+   struct hk_image ovf_img = imgs[8];
+   struct hk_image_view ovf_view = views[8];
+   ovf_view.vk.image = &ovf_img.vk;
+   uint64_t expected_ovf_bloom = 0;
+   for (unsigned i = 0; i < 17; ++i) {
+      ovf_img.planes[0].addr = UINT64_C(0x90000000) + (uint64_t)i * 0x10000;
+      expected_ovf_bloom |= hk_sync_image_bloom(ovf_img.planes[0].addr);
+      VkDescriptorImageInfo oi = {
+         .imageView = hk_image_view_to_handle(&ovf_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      VkWriteDescriptorSet ow = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&late_set3),
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &oi,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &ow, 0, NULL);
+      if (i < 16)
+         assert(!late_set3.uab_cs_storage_img_vas.incomplete);
+   }
+   assert(late_set3.uab_cs_storage_img_vas.incomplete);
+   assert(!late_set3.uab_cs_storage_img_unsafe);
+   assert(late_set3.uab_cs_storage_img_bloom == expected_ovf_bloom);
+   assert(late_set3.uab_cs_storage_img_gen == 34 &&
+          !late_set3.uab_cs_storage_img_writers);
+   vk_object_base_finish(&late_set3.base);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &late_layout->vk);
+   free(late_buf);
+
+   /* Cross-binding overflow poisoning in write_storage_image_view_desc_array(),
+    * write_buffer_view_desc_array(), and hk_UpdateDescriptorSets() (both
+    * non-UAB and UAB sets). */
+   {
+      /* (a) Storage image write starting in a FRAGMENT-only binding and
+       *     spilling into a COMPUTE storage image binding. */
+      const VkDescriptorSetLayoutBinding stor_ovf_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags stor_uab_flags[] = {
+         0,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo stor_uab_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(stor_uab_flags),
+         .pBindingFlags = stor_uab_flags,
+      };
+      struct hk_descriptor_set_layout *stor_non_uab = create_layout(
+         e, 0, stor_ovf_bindings, ARRAY_SIZE(stor_ovf_bindings), NULL);
+      struct hk_descriptor_set_layout *stor_uab = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         stor_ovf_bindings, ARRAY_SIZE(stor_ovf_bindings), &stor_uab_info);
+      assert(stor_uab->has_uab_cs_images);
+
+      const uint32_t ssz = stor_non_uab->non_variable_descriptor_buffer_size;
+      uint8_t *smem = calloc(1, ssz);
+      assert(smem);
+      const VkDescriptorImageInfo two_stor[2] = {
+         {.imageView = hk_image_view_to_handle(&views[0]),
+          .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+         {.imageView = hk_image_view_to_handle(&views[1]),
+          .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+      };
+      const uint64_t two_bloom = hk_sync_image_bloom(imgs[0].planes[0].addr) |
+                                 hk_sync_image_bloom(imgs[1].planes[0].addr);
+
+      struct hk_descriptor_set s_plain;
+      init_set(&s_plain, stor_non_uab, smem, ssz);
+      s_plain.base.device = &e->dev.vk;
+      const VkWriteDescriptorSet w_stor_ovf = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&s_plain),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = two_stor,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &w_stor_ovf, 0, NULL);
+      assert(s_plain.cs_img_bloom == two_bloom);
+      assert(s_plain.cs_storage_img_bloom == two_bloom);
+      vk_object_base_finish(&s_plain.base);
+
+      struct hk_descriptor_set s_uab;
+      memset(smem, 0, ssz);
+      init_set(&s_uab, stor_uab, smem, ssz);
+      s_uab.base.device = &e->dev.vk;
+      VkWriteDescriptorSet w_stor_uab = w_stor_ovf;
+      w_stor_uab.dstSet = hk_descriptor_set_to_handle(&s_uab);
+      hk_UpdateDescriptorSets(dev, 1, &w_stor_uab, 0, NULL);
+      assert(s_uab.uab_cs_img_unsafe && s_uab.uab_cs_img_vas.incomplete);
+      assert(s_uab.uab_cs_storage_img_unsafe &&
+             s_uab.uab_cs_storage_img_vas.incomplete);
+      assert(!s_uab.uab_cs_img_writers && !s_uab.uab_cs_storage_img_writers);
+      assert(s_uab.uab_cs_storage_img_gen >= 2);
+      vk_object_base_finish(&s_uab.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &stor_uab->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &stor_non_uab->vk);
+      free(smem);
+
+      /* (b) Uniform texel buffer write (storage=false) starting in a
+       *     FRAGMENT-only binding and overflowing into VS/CS bindings must
+       *     poison all image/UAB unsafe flags regardless of stage/storage. */
+      const VkDescriptorSetLayoutBinding bv_ovf_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1,
+          VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1,
+          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags bv_uab_flags[] = {
+         0,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo bv_uab_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(bv_uab_flags),
+         .pBindingFlags = bv_uab_flags,
+      };
+      struct hk_descriptor_set_layout *bv_non_uab = create_layout(
+         e, 0, bv_ovf_bindings, ARRAY_SIZE(bv_ovf_bindings), NULL);
+      struct hk_descriptor_set_layout *bv_uab = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         bv_ovf_bindings, ARRAY_SIZE(bv_ovf_bindings), &bv_uab_info);
+      assert(bv_uab->has_uab_vs_images && bv_uab->has_uab_cs_images);
+
+      const uint32_t bvsz = bv_non_uab->non_variable_descriptor_buffer_size;
+      uint8_t *bvmem = calloc(1, bvsz);
+      assert(bvmem);
+      const VkBufferView two_bvs[2] = {
+         hk_buffer_view_to_handle(&e->bviews[0]),
+         hk_buffer_view_to_handle(&e->bviews[1]),
+      };
+
+      struct hk_descriptor_set bv_plain;
+      init_set(&bv_plain, bv_non_uab, bvmem, bvsz);
+      bv_plain.base.device = &e->dev.vk;
+      const VkWriteDescriptorSet w_bv_ovf = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&bv_plain),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .pTexelBufferView = two_bvs,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &w_bv_ovf, 0, NULL);
+      assert(bv_plain.vs_img_unsafe);
+      assert(bv_plain.gfx_img_unsafe && bv_plain.gfx_img_alias_unsafe);
+      assert(bv_plain.cs_img_unsafe && bv_plain.cs_storage_img_unsafe);
+      vk_object_base_finish(&bv_plain.base);
+
+      struct hk_descriptor_set bv_uab_set;
+      memset(bvmem, 0, bvsz);
+      init_set(&bv_uab_set, bv_uab, bvmem, bvsz);
+      bv_uab_set.base.device = &e->dev.vk;
+      VkWriteDescriptorSet w_bv_uab = w_bv_ovf;
+      w_bv_uab.dstSet = hk_descriptor_set_to_handle(&bv_uab_set);
+      hk_UpdateDescriptorSets(dev, 1, &w_bv_uab, 0, NULL);
+      assert(bv_uab_set.vs_img_unsafe && bv_uab_set.uab_vs_img_vas.incomplete);
+      assert(bv_uab_set.uab_cs_img_unsafe &&
+             bv_uab_set.uab_cs_img_vas.incomplete);
+      assert(bv_uab_set.uab_cs_storage_img_unsafe &&
+             bv_uab_set.uab_cs_storage_img_vas.incomplete);
+      assert(!bv_uab_set.uab_vs_img_writers &&
+             !bv_uab_set.uab_cs_img_writers &&
+             !bv_uab_set.uab_cs_storage_img_writers);
+      assert(bv_uab_set.uab_vs_img_gen >= 2 &&
+             bv_uab_set.uab_cs_storage_img_gen >= 2);
+      vk_object_base_finish(&bv_uab_set.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &bv_uab->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &bv_non_uab->vk);
+      free(bvmem);
+
+      /* (c) Non-image (UBO) write overflowing a binding on a UAB set must
+       *     poison uab_cs_img, uab_cs_storage_img, and uab_vs_img. */
+      const VkDescriptorSetLayoutBinding ubo_ovf_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      };
+      const VkDescriptorBindingFlags ubo_ovf_flags[] = {
+         0,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo ubo_ovf_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(ubo_ovf_flags),
+         .pBindingFlags = ubo_ovf_flags,
+      };
+      struct hk_descriptor_set_layout *ubo_uab_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         ubo_ovf_bindings, ARRAY_SIZE(ubo_ovf_bindings), &ubo_ovf_info);
+      const uint32_t usz = ubo_uab_layout->non_variable_descriptor_buffer_size;
+      uint8_t *umem = calloc(1, usz);
+      assert(umem);
+      struct hk_descriptor_set uset;
+      init_set(&uset, ubo_uab_layout, umem, usz);
+      uset.base.device = &e->dev.vk;
+      const VkDescriptorBufferInfo two_ubos[2] = {
+         {.buffer = hk_buffer_to_handle(&e->buffers[0]), .offset = 0,
+          .range = 64},
+         {.buffer = hk_buffer_to_handle(&e->buffers[1]), .offset = 0,
+          .range = 64},
+      };
+      const VkWriteDescriptorSet w_ubo_ovf = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&uset),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = two_ubos,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &w_ubo_ovf, 0, NULL);
+      assert(uset.uab_cs_img_unsafe && uset.uab_cs_img_vas.incomplete);
+      assert(uset.uab_cs_storage_img_unsafe &&
+             uset.uab_cs_storage_img_vas.incomplete);
+      assert(uset.vs_img_unsafe && uset.uab_vs_img_vas.incomplete);
+      assert(!uset.uab_cs_img_writers && !uset.uab_cs_storage_img_writers &&
+             !uset.uab_vs_img_writers);
+      vk_object_base_finish(&uset.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &ubo_uab_layout->vk);
+      free(umem);
+   }
+
+   /* Tightened vs_img_unsafe copy on has_uab_vs_images:
+    * 1) Non-VS single-binding copy does not touch vs_img_unsafe or uab_vs_img.
+    * 2) Single-binding copy from a clean non-UAB VS set merges vs_img_bloom
+    *    without poisoning vs_img_unsafe while marking uab_vs_img_vas.incomplete
+    *    and bracketing uab_vs_img_gen/writers. */
+   {
+      const VkDescriptorSetLayoutBinding split_vs_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags split_vs_flags[] = {
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo split_vs_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(split_vs_flags),
+         .pBindingFlags = split_vs_flags,
+      };
+      struct hk_descriptor_set_layout *vs_uab_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         split_vs_bindings, ARRAY_SIZE(split_vs_bindings), &split_vs_info);
+      struct hk_descriptor_set_layout *vs_plain_layout = create_layout(
+         e, 0, split_vs_bindings, ARRAY_SIZE(split_vs_bindings), NULL);
+      assert(vs_uab_layout->has_uab_vs_images &&
+             vs_uab_layout->has_uab_cs_images);
+      const uint32_t vsz = vs_uab_layout->non_variable_descriptor_buffer_size;
+      uint8_t *vmem_src = calloc(1, vsz);
+      uint8_t *vmem_dst = calloc(1, vsz);
+      assert(vmem_src && vmem_dst);
+      struct hk_descriptor_set vsrc, vdst;
+      init_set(&vsrc, vs_plain_layout, vmem_src, vsz);
+      init_set(&vdst, vs_uab_layout, vmem_dst, vsz);
+      vsrc.base.device = &e->dev.vk;
+      vdst.base.device = &e->dev.vk;
+
+      const VkDescriptorImageInfo vs_info = {
+         .imageView = hk_image_view_to_handle(&views[2]),
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkDescriptorImageInfo cs_info = {
+         .imageView = hk_image_view_to_handle(&views[3]),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet w_vsrc[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&vsrc),
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &vs_info,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&vsrc),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &cs_info,
+         },
+      };
+      hk_UpdateDescriptorSets(dev, 2, w_vsrc, 0, NULL);
+
+      /* Copy CS-only binding 1 -> binding 1: must NOT touch vs_img_unsafe. */
+      const VkCopyDescriptorSet copy_cs_only = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&vsrc),
+         .srcBinding = 1,
+         .dstSet = hk_descriptor_set_to_handle(&vdst),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+      };
+      hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_cs_only);
+      assert(!vdst.vs_img_unsafe);
+      assert(vdst.uab_vs_img_gen == 0 && !vdst.uab_vs_img_writers);
+
+      /* Copy clean non-UAB VS binding 0 -> binding 0: keeps vs_img_unsafe
+       * false, merges bloom, marks vas.incomplete, bumps uab_vs_img_gen. */
+      const VkCopyDescriptorSet copy_vs_clean = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&vsrc),
+         .srcBinding = 0,
+         .dstSet = hk_descriptor_set_to_handle(&vdst),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+      };
+      hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_vs_clean);
+      assert(!vdst.vs_img_unsafe);
+      assert(vdst.vs_img_bloom == hk_sync_image_bloom(imgs[2].planes[0].addr));
+      assert(vdst.uab_vs_img_vas.incomplete);
+      assert(vdst.uab_vs_img_gen == 2 && !vdst.uab_vs_img_writers);
+
+      vk_object_base_finish(&vsrc.base);
+      vk_object_base_finish(&vdst.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &vs_plain_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &vs_uab_layout->vk);
+      free(vmem_src);
+      free(vmem_dst);
+   }
+
+   /* Non-buffer overwrites into a VK_DESCRIPTOR_TYPE_MUTABLE_EXT binding must
+    * advance buf_update_gen (including sampled-image single-element fast-path
+    * bailout, storage image, texel buffer view, and acceleration structure). */
+   {
+      const VkDescriptorType mut_types[] = {
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      };
+      const VkMutableDescriptorTypeListEXT mut_list = {
+         .descriptorTypeCount = ARRAY_SIZE(mut_types),
+         .pDescriptorTypes = mut_types,
+      };
+      const VkDescriptorBindingFlags mut_flags =
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo mut_flags_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindingFlags = &mut_flags,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_info = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .pNext = &mut_flags_info,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &mut_list,
+      };
+      const VkDescriptorSetLayoutBinding mut_binding = {
+         0, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 2, VK_SHADER_STAGE_ALL, NULL,
+      };
+      struct hk_descriptor_set_layout *mut_layout = create_layout(
+         e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         &mut_binding, 1, &mut_info);
+      const uint32_t msz = mut_layout->non_variable_descriptor_buffer_size;
+      uint8_t *mmem = calloc(1, msz);
+      assert(mmem);
+      struct hk_descriptor_set mset;
+      init_set(&mset, mut_layout, mmem, msz);
+      mset.base.device = &e->dev.vk;
+
+      const VkDescriptorBufferInfo m_ubo = {
+         .buffer = hk_buffer_to_handle(&e->buffers[0]),
+         .offset = 0,
+         .range = 64,
+      };
+      const VkWriteDescriptorSet mw_ubo = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&mset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &m_ubo,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &mw_ubo, 0, NULL);
+      assert(mset.buf_update_gen == 2 && !mset.buf_update_writers);
+
+      const VkDescriptorImageInfo m_samp = {
+         .imageView = hk_image_view_to_handle(&views[0]),
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkWriteDescriptorSet mw_samp = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&mset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &m_samp,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &mw_samp, 0, NULL);
+      assert(mset.buf_update_gen == 4 && !mset.buf_update_writers);
+
+      const VkDescriptorImageInfo m_stor = {
+         .imageView = hk_image_view_to_handle(&views[1]),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet mw_stor = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&mset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &m_stor,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &mw_stor, 0, NULL);
+      assert(mset.buf_update_gen == 6 && !mset.buf_update_writers);
+
+      const VkBufferView m_bv = hk_buffer_view_to_handle(&e->bviews[0]);
+      const VkWriteDescriptorSet mw_bv = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&mset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .pTexelBufferView = &m_bv,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &mw_bv, 0, NULL);
+      assert(mset.buf_update_gen == 8 && !mset.buf_update_writers);
+
+      const VkAccelerationStructureKHR m_as =
+         vk_acceleration_structure_to_handle(&e->accels[0]);
+      const VkWriteDescriptorSetAccelerationStructureKHR m_as_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+         .accelerationStructureCount = 1,
+         .pAccelerationStructures = &m_as,
+      };
+      const VkWriteDescriptorSet mw_as = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .pNext = &m_as_info,
+         .dstSet = hk_descriptor_set_to_handle(&mset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &mw_as, 0, NULL);
+      assert(mset.buf_update_gen == 10 && !mset.buf_update_writers);
+
+      vk_object_base_finish(&mset.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &mut_layout->vk);
+      free(mmem);
+   }
+
+   /* Buffer descriptor seqlock (buf_update_gen/writers), buf_written_end
+    * high-water mark, and has_unsafe_buf positive + negative propagation:
+    * non-UAB layouts skip SEQ_CST seqlock bumps on the hot path while still
+    * tracking buf_written_end and has_unsafe_buf; UAB layouts bracket writes
+    * and copies with buf_update_gen/writers. */
+   for (int is_uab = 0; is_uab < 2; ++is_uab) {
+      const VkDescriptorSetLayoutBinding buf_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags buf_bflags[2] = {
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo buf_bflags_info = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = buf_bflags,
+      };
+      struct hk_descriptor_set_layout *buf_layout = create_layout(
+         e,
+         is_uab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT
+                : 0,
+         buf_bindings, ARRAY_SIZE(buf_bindings),
+         is_uab ? &buf_bflags_info : NULL);
+      const uint32_t bsz = buf_layout->non_variable_descriptor_buffer_size;
+      uint8_t *bmem_src = calloc(1, bsz);
+      uint8_t *bmem_dst = calloc(1, bsz);
+      assert(bmem_src && bmem_dst);
+      struct hk_descriptor_set bset_src, bset_dst;
+      init_set(&bset_src, buf_layout, bmem_src, bsz);
+      init_set(&bset_dst, buf_layout, bmem_dst, bsz);
+      bset_src.base.device = &e->dev.vk;
+      bset_dst.base.device = &e->dev.vk;
+      bset_src.buf_written_end_valid = true;
+      bset_dst.buf_written_end_valid = true;
+
+      struct hk_buffer clean_bufs[2] = {e->buffers[0], e->buffers[1]};
+      clean_bufs[0].storage_backing_handle = 1;
+      clean_bufs[1].storage_backing_handle = 2;
+      const VkDescriptorBufferInfo bi_clean[2] = {
+         {.buffer = hk_buffer_to_handle(&clean_bufs[0]), .offset = 0,
+          .range = 1024},
+         {.buffer = hk_buffer_to_handle(&clean_bufs[1]), .offset = 0,
+          .range = 1024},
+      };
+      const VkWriteDescriptorSet wb_single = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&bset_src),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_clean[0],
+      };
+      hk_UpdateDescriptorSets(dev, 1, &wb_single, 0, NULL);
+      assert(bset_src.buf_update_gen == (is_uab ? 2u : 0u) &&
+             !bset_src.buf_update_writers);
+      assert(bset_src.buf_written_end >=
+             buf_layout->binding[0].offset + buf_layout->binding[0].stride);
+      assert(!bset_src.has_unsafe_buf);
+
+      const VkWriteDescriptorSet wb_arr = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&bset_src),
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = bi_clean,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &wb_arr, 0, NULL);
+      assert(bset_src.buf_update_gen == (is_uab ? 4u : 0u) &&
+             !bset_src.buf_update_writers);
+      assert(bset_src.buf_written_end >=
+             buf_layout->binding[1].offset + 2 * buf_layout->binding[1].stride);
+      assert(!bset_src.has_unsafe_buf);
+
+      struct hk_buffer raw_buf = clean_bufs[0];
+      raw_buf.raw_addr_wrapper = true;
+      const VkDescriptorBufferInfo bi_raw = {
+         .buffer = hk_buffer_to_handle(&raw_buf),
+         .offset = 0,
+         .range = 1024,
+      };
+      const VkWriteDescriptorSet wb_raw = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&bset_src),
+         .dstBinding = 0,
+         .dstArrayElement = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_raw,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &wb_raw, 0, NULL);
+      assert(bset_src.buf_update_gen == (is_uab ? 6u : 0u) &&
+             !bset_src.buf_update_writers);
+      assert(bset_src.has_unsafe_buf);
+
+      const VkCopyDescriptorSet cb_unsafe = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&bset_src),
+         .srcBinding = 0,
+         .srcArrayElement = 0,
+         .dstSet = hk_descriptor_set_to_handle(&bset_dst),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+      };
+      hk_UpdateDescriptorSets(dev, 0, NULL, 1, &cb_unsafe);
+      assert(bset_dst.buf_update_gen == (is_uab ? 2u : 0u) &&
+             !bset_dst.buf_update_writers);
+      assert(bset_dst.has_unsafe_buf);
+      assert(bset_dst.buf_written_end == bset_dst.size);
+
+      vk_object_base_finish(&bset_src.base);
+      vk_object_base_finish(&bset_dst.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &buf_layout->vk);
+      free(bmem_src);
+      free(bmem_dst);
+   }
+
+   /* Non-UAB dst_is_cs_img copy with src_spans_bindings must fail closed and
+    * mark both cs_img_unsafe and cs_storage_img_unsafe. */
+   {
+      const VkDescriptorSetLayoutBinding src_span_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+          NULL},
+      };
+      const VkDescriptorSetLayoutBinding dst_cs_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      struct hk_descriptor_set_layout *src_span_layout = create_layout(
+         e, 0, src_span_bindings, ARRAY_SIZE(src_span_bindings), NULL);
+      struct hk_descriptor_set_layout *dst_cs_layout = create_layout(
+         e, 0, dst_cs_bindings, ARRAY_SIZE(dst_cs_bindings), NULL);
+      const uint32_t ssz = src_span_layout->non_variable_descriptor_buffer_size;
+      const uint32_t dsz = dst_cs_layout->non_variable_descriptor_buffer_size;
+      uint8_t *smem = calloc(1, ssz);
+      uint8_t *dmem = calloc(1, dsz);
+      assert(smem && dmem);
+      struct hk_descriptor_set csrc, cdst;
+      init_set(&csrc, src_span_layout, smem, ssz);
+      init_set(&cdst, dst_cs_layout, dmem, dsz);
+      csrc.base.device = &e->dev.vk;
+      cdst.base.device = &e->dev.vk;
+
+      const VkCopyDescriptorSet copy_span = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&csrc),
+         .srcBinding = 0,
+         .srcArrayElement = 0,
+         .dstSet = hk_descriptor_set_to_handle(&cdst),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+      };
+      hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_span);
+      assert(cdst.cs_img_unsafe);
+      assert(cdst.cs_storage_img_unsafe);
+
+      vk_object_base_finish(&csrc.base);
+      vk_object_base_finish(&cdst.base);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &src_span_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &dst_cs_layout->vk);
+      free(smem);
+      free(dmem);
+   }
+
    /* 2b. ALIAS_BIT tracking: matching image_va_alias_gen encodes gen + 1 and
     *     keeps vs_img_unsafe false; a subsequent different gen trips
     *     HK_VS_IMG_ALIAS_UNSAFE + vs_img_unsafe. */
@@ -4541,12 +5327,24 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
     * bulk-zeroes/evicts MAX2(used, dirty_offset) with a deferred fence,
     * resetting dirty_offset to 0 so subsequent UAB allocations need 0 flushes. */
    const uint32_t uab_set_size = uab_set->size;
+   const uint64_t uab_aid_before = uab_set->alloc_id;
+   const uint32_t uab_buf_gen_before = uab_set->buf_update_gen;
+   const uint32_t uab_vs_gen_before = uab_set->uab_vs_img_gen;
+   const uint32_t uab_cs_gen_before = uab_set->uab_cs_storage_img_gen;
+   assert(uab_aid_before != 0);
+   assert(uab_set->buf_written_end_valid && uab_set->buf_written_end == 0);
    memset(pool_mem, 0xbb, uab_set_size);
    hk_desc_clear_unfence_flush();
    reset_flushes();
    const uint64_t sg_before = e->dev.uab_sampler_update_gen;
    const uint64_t rg_before = e->dev.uab_resource_update_gen;
    assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   /* Linear pool reset fast-path must still invalidate alloc_id and bump all
+    * deferred UAB seqlock generations before recycling set objects. */
+   assert(uab_set->alloc_id == 0);
+   assert(uab_set->buf_update_gen == uab_buf_gen_before + 1);
+   assert(uab_set->uab_vs_img_gen == uab_vs_gen_before + 1);
+   assert(uab_set->uab_cs_storage_img_gen == uab_cs_gen_before + 1);
    assert(!pool->has_uab_sets);
    assert(pool->dirty_offset == 0);
    assert(e->dev.uab_sampler_update_gen == sg_before + 1);
@@ -4556,12 +5354,18 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    for (uint32_t b = 0; b < uab_set_size; ++b)
       assert(pool_mem[b] == 0);
 
-   /* Subsequent UAB allocation on the clean pool emits zero flushes. */
+   /* Subsequent UAB allocation on the clean pool emits zero flushes and gets a
+    * strictly fresh nonzero alloc_id even when recycling the same pointer. */
    hk_desc_drain_flush_fence();
    reset_flushes();
    assert(hk_AllocateDescriptorSets(dev, &alloc_uab, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *uab_set2 = hk_descriptor_set_from_handle(ds);
+   assert(uab_set2 == uab_set);
+   assert(uab_set2->alloc_id != 0 && uab_set2->alloc_id != uab_aid_before);
+   assert(uab_set2->buf_update_gen == 0 && uab_set2->buf_update_writers == 0);
    assert(flush_count == 0 && fence_count == 0 && !hk_desc_flush_fence_pending);
    assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   assert(uab_set2->alloc_id == 0);
 
    /* Non-UAB allocation followed by reset must NOT bump UAB gens. */
    assert(hk_AllocateDescriptorSets(dev, &alloc_plain, &ds) == VK_SUCCESS);

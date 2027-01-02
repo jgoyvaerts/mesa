@@ -379,6 +379,10 @@ struct hk_device_memory {
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
    bool buf_va_binds_all_aliased;
+   /* Set under hk_device::image_va_binds_lock when any tracked image bound to
+    * this memory is destroyed, so a subsequent buffer bind onto this memory
+    * conservatively bumps dev->buf_img_va_alias_gen. */
+   bool had_image_destroy;
    /* Bitmask of enum hk_img_dim_bits ever bound to this memory object
     * (HK_IMG_DIM_2D is also set when image_va_binds_all_aliased becomes true),
     * guarded by hk_device::image_va_binds_lock. */
