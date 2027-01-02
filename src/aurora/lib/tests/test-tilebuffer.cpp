@@ -2026,3 +2026,42 @@ TEST(Tilebuffer, G17PClassifyMrtAllCombinations)
       EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&spilled));
    }
 }
+
+TEST(Tilebuffer, G18G96KibMsaaWideSampleNoUscOverflow)
+{
+   enum pipe_format rgba32f_8[AGX_MAX_RENDER_TARGETS];
+   for (unsigned i = 0; i < AGX_MAX_RENDER_TARGETS; ++i)
+      rgba32f_8[i] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   /* G18G 96 KiB resident budget with 2x MSAA and 8 RGBA32F targets produces
+    * sample_size_B = 128 (> 120-byte USC_SHARED 4-bit stride limit) with
+    * tile_size = 16x16 and total_size = 65536 (<= 64 KiB). Packing must leave
+    * the legacy USC_SHARED record empty instead of asserting or overflowing
+    * sample_stride_in_8_bytes. */
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout_with_limits(
+      rgba32f_8, AGX_MAX_RENDER_TARGETS, 2, false, 128, 96 * 1024, 2048);
+
+   EXPECT_FALSE(tib.native_imageblock);
+   EXPECT_FALSE(agx_tilebuffer_spills(&tib));
+   EXPECT_EQ(tib.sample_size_B, 128u);
+   EXPECT_EQ(tib.tile_size, 16u * 16u);
+   EXPECT_EQ(agx_tilebuffer_total_size(&tib), 65536u);
+
+   struct agx_usc_shared_packed zero_usc = {};
+   EXPECT_EQ(memcmp(&tib.usc, &zero_usc, sizeof(tib.usc)), 0);
+
+   /* Re-packing via agx_tilebuffer_apply_first_mask() must preserve the empty
+    * legacy USC_SHARED record rather than overflowing on re-pack. */
+   agx_tilebuffer_apply_first_mask(&tib, 0x3);
+   EXPECT_EQ(tib.sample_size_B, 128u);
+   EXPECT_EQ(agx_tilebuffer_total_size(&tib), 65536u);
+   EXPECT_EQ(memcmp(&tib.usc, &zero_usc, sizeof(tib.usc)), 0);
+
+   /* Control: a layout within both 64 KiB and 120 B/sample still packs
+    * USC_SHARED. */
+   struct agx_tilebuffer_layout fits = agx_build_tilebuffer_layout_with_limits(
+      rgba32f_8, 7, 2, false, 128, 96 * 1024, 2048);
+   EXPECT_EQ(fits.sample_size_B, 112u);
+   EXPECT_EQ(agx_tilebuffer_total_size(&fits), 112u * 2u * 16u * 16u);
+   EXPECT_NE(memcmp(&fits.usc, &zero_usc, sizeof(fits.usc)), 0);
+}
