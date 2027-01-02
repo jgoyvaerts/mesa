@@ -1122,12 +1122,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pImageFormatInfo->format);
 
+   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *drm_mod_info =
+      vk_find_struct_const(pImageFormatInfo->pNext,
+                           PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+
    /* For the purposes of these checks, we don't care about all the extra
     * YCbCr features and we just want the accumulation of features available
     * to all planes of the given format.
     */
    VkFormatFeatureFlags2 features;
-   if (ycbcr_info == NULL) {
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      if (!drm_mod_info)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      features = hk_get_drm_format_modifier_features(
+         pdev, pImageFormatInfo->format, drm_mod_info->drmFormatModifier);
+   } else if (ycbcr_info == NULL) {
       features = hk_get_image_plane_format_features(
          pdev, pImageFormatInfo->format, pImageFormatInfo->tiling);
    } else {
@@ -1300,9 +1309,6 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
-   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *drm_mod_info =
-      vk_find_struct_const(pImageFormatInfo->pNext,
-                           PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
    const bool interchange =
       pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
       drm_mod_info &&
@@ -1361,12 +1367,16 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    default:
       UNREACHABLE("Invalid image type");
    }
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   const bool linear_tiling =
+      pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+      (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       drm_mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
+   if (linear_tiling)
       maxArraySize = 1;
 
    assert(util_is_power_of_two_nonzero(max_dim));
    uint32_t maxMipLevels = util_logbase2(max_dim) + 1;
-   if (ycbcr_info != NULL || pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   if (ycbcr_info != NULL || linear_tiling)
       maxMipLevels = 1;
    if (interchange || g17p_compressed) {
       maxMipLevels = 1;
@@ -1911,7 +1921,14 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
          return DRM_FORMAT_MOD_APPLE_INTERCHANGE;
    }
 
+   struct hk_physical_device *pdev = hk_device_physical(dev);
    for (uint32_t i = 0; i < modifier_count; ++i) {
+      if (!hk_get_drm_format_modifier_features(pdev, info->format,
+                                               modifiers[i]))
+         continue;
+      if (modifiers[i] == DRM_FORMAT_MOD_LINEAR &&
+          (info->mipLevels > 1 || info->samples > VK_SAMPLE_COUNT_1_BIT))
+         continue;
       if (!can_compress &&
           modifiers[i] == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED)
          continue;
@@ -2046,9 +2063,10 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
 
-         modifier = choose_drm_format_mod(dev, image->plane_count, pCreateInfo,
-                                          mod_list_info->drmFormatModifierCount,
-                                          mod_list_info->pDrmFormatModifiers);
+         if (mod_list_info)
+            modifier = choose_drm_format_mod(dev, image->plane_count, pCreateInfo,
+                                             mod_list_info->drmFormatModifierCount,
+                                             mod_list_info->pDrmFormatModifiers);
 
       }
 
@@ -2057,6 +2075,17 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
                           "no compatible DRM format modifier for image");
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
       image->vk.drm_format_mod = modifier;
+
+      if (!hk_get_drm_format_modifier_features(hk_device_physical(dev),
+                                               pCreateInfo->format,
+                                               image->vk.drm_format_mod) ||
+          (image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR &&
+           (pCreateInfo->mipLevels > 1 ||
+            pCreateInfo->samples > VK_SAMPLE_COUNT_1_BIT)))
+         return vk_errorf(
+            dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+            "DRM format modifier 0x%" PRIx64 " is unsupported for image",
+            image->vk.drm_format_mod);
    }
 
    if (mod_explicit_info &&

@@ -32,8 +32,15 @@ uint64_t agx_best_modifiers[] = {
 
 static VkFormatFeatureFlags2
 hk_modifier_features(const struct agx_device *dev, uint64_t mod,
-                     VkFormat vk_format, const VkFormatProperties3 *props)
+                     VkFormat vk_format, const VkFormatProperties3 *props,
+                     VkFormatFeatureFlags2 drm_mod_features)
 {
+   /* Formats excluded from VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT (e.g.
+    * padded 3-component NPOT formats, block-compressed formats, packed 4:2:2
+    * YCbCr) must not advertise any DRM format modifiers. */
+   if (!drm_mod_features)
+      return 0;
+
    /* There's no corresponding fourcc, so don't advertise modifiers */
    if (vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
        vk_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
@@ -86,14 +93,36 @@ hk_modifier_features(const struct agx_device *dev, uint64_t mod,
 
    if (mod == DRM_FORMAT_MOD_LINEAR)
       return props->linearTilingFeatures;
-   else
+
+   if (mod == DRM_FORMAT_MOD_APPLE_GPU_TILED)
       return props->optimalTilingFeatures;
+
+   return 0;
+}
+
+VkFormatFeatureFlags2
+hk_get_drm_format_modifier_features(struct hk_physical_device *pdevice,
+                                    VkFormat format, uint64_t mod)
+{
+   const VkFormatFeatureFlags2 drm_mod2 = hk_get_image_format_features(
+      pdevice, format, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+   if (!drm_mod2)
+      return 0;
+
+   const VkFormatProperties3 props3 = {
+      .linearTilingFeatures =
+         hk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_LINEAR),
+      .optimalTilingFeatures =
+         hk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_OPTIMAL),
+   };
+   return hk_modifier_features(&pdevice->dev, mod, format, &props3, drm_mod2);
 }
 
 static void
 get_drm_format_modifier_properties_list(
    const struct hk_physical_device *physical_device, VkFormat vk_format,
-   VkDrmFormatModifierPropertiesListEXT *list, const VkFormatProperties3 *props)
+   VkDrmFormatModifierPropertiesListEXT *list, const VkFormatProperties3 *props,
+   VkFormatFeatureFlags2 drm_mod_features)
 {
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,
                           list->pDrmFormatModifierProperties,
@@ -101,8 +130,8 @@ get_drm_format_modifier_properties_list(
 
    for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); ++i) {
       uint64_t mod = agx_best_modifiers[i];
-      VkFormatFeatureFlags2 flags =
-         hk_modifier_features(&physical_device->dev, mod, vk_format, props);
+      VkFormatFeatureFlags2 flags = hk_modifier_features(
+         &physical_device->dev, mod, vk_format, props, drm_mod_features);
 
       if (!flags)
          continue;
@@ -123,7 +152,8 @@ get_drm_format_modifier_properties_list(
 static void
 get_drm_format_modifier_properties_list_2(
    const struct hk_physical_device *physical_device, VkFormat vk_format,
-   VkDrmFormatModifierPropertiesList2EXT *list, const VkFormatProperties3 *props)
+   VkDrmFormatModifierPropertiesList2EXT *list,
+   const VkFormatProperties3 *props, VkFormatFeatureFlags2 drm_mod_features)
 {
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out,
                           list->pDrmFormatModifierProperties,
@@ -131,8 +161,8 @@ get_drm_format_modifier_properties_list_2(
 
    for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); ++i) {
       uint64_t mod = agx_best_modifiers[i];
-      VkFormatFeatureFlags2 flags =
-         hk_modifier_features(&physical_device->dev, mod, vk_format, props);
+      VkFormatFeatureFlags2 flags = hk_modifier_features(
+         &physical_device->dev, mod, vk_format, props, drm_mod_features);
 
       if (!flags)
          continue;
@@ -156,11 +186,13 @@ hk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
 {
    VK_FROM_HANDLE(hk_physical_device, pdevice, physicalDevice);
 
-   VkFormatFeatureFlags2 linear2, optimal2, buffer2;
+   VkFormatFeatureFlags2 linear2, optimal2, buffer2, drm_mod2;
    linear2 =
       hk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_LINEAR);
    optimal2 =
       hk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_OPTIMAL);
+   drm_mod2 = hk_get_image_format_features(
+      pdevice, format, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
    buffer2 = hk_get_buffer_format_features(pdevice, format);
 
    pFormatProperties->formatProperties = (VkFormatProperties){
@@ -188,13 +220,13 @@ hk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
       }
 
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT:
-         get_drm_format_modifier_properties_list(pdevice, format, ext,
-                                                 &props3);
+         get_drm_format_modifier_properties_list(pdevice, format, ext, &props3,
+                                                 drm_mod2);
          break;
 
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT:
          get_drm_format_modifier_properties_list_2(pdevice, format, ext,
-                                                   &props3);
+                                                   &props3, drm_mod2);
          break;
 
       default:

@@ -4,6 +4,8 @@
  */
 #undef NDEBUG
 #include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "aurora/lib/agx_bytes.h"
@@ -2770,6 +2772,330 @@ main(void)
    }
 
    check_image_view_usage_gated_descs(pdev);
+
+   /* VK_EXT_image_drm_format_modifier contract across M1-M5:
+    * - Excluded formats (3-component NPOT, block-compressed, packed 4:2:2
+    *   YCbCr) must advertise 0 DRM format modifiers.
+    * - R32_UINT keeps STORAGE_IMAGE_ATOMIC_BIT on GPU_TILED (not LINEAR).
+    * - ImageFormatProperties2 enforces per-modifier features and linear
+    *   maxMipLevels=1 / maxArrayLayers=1, rejecting linear depth/stencil and
+    *   unknown/missing modifiers.
+    * - hk_CreateImage rejects unsupported modifiers and invalid linear
+    *   mip/MSAA shapes cleanly instead of aborting inside AIL layout creation.
+    */
+   {
+      const enum agx_chip chips[] = {
+         AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G16G,
+         AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
+      };
+      const VkFormat excluded_formats[] = {
+         VK_FORMAT_R8G8B8_UNORM,
+         VK_FORMAT_B8G8R8_UNORM,
+         VK_FORMAT_R16G16B16_SFLOAT,
+         VK_FORMAT_R32G32B32_SFLOAT,
+         VK_FORMAT_BC7_UNORM_BLOCK,
+         VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+         VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+         VK_FORMAT_G8B8G8R8_422_UNORM,
+      };
+      const VkFormat ds_formats[] = {
+         VK_FORMAT_D32_SFLOAT,
+         VK_FORMAT_D16_UNORM,
+         VK_FORMAT_S8_UINT,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+      };
+      unsigned failures = 0;
+
+      for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+         pdev->dev.chip = chips[ci];
+         pdev->dev.debug = 0;
+         pdev->dev.params.features = 0;
+         pdev->dev.params.num_dies = 1;
+         VkPhysicalDevice phys = hk_physical_device_to_handle(pdev);
+
+         for (unsigned fi = 0; fi < ARRAY_SIZE(excluded_formats); ++fi) {
+            VkDrmFormatModifierPropertiesEXT mods1[8];
+            VkDrmFormatModifierPropertiesListEXT list1 = {
+               .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+               .drmFormatModifierCount = ARRAY_SIZE(mods1),
+               .pDrmFormatModifierProperties = mods1,
+            };
+            VkDrmFormatModifierProperties2EXT mods2[8];
+            VkDrmFormatModifierPropertiesList2EXT list2 = {
+               .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
+               .pNext = &list1,
+               .drmFormatModifierCount = ARRAY_SIZE(mods2),
+               .pDrmFormatModifierProperties = mods2,
+            };
+            VkFormatProperties2 props = {
+               .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+               .pNext = &list2,
+            };
+            hk_GetPhysicalDeviceFormatProperties2(phys, excluded_formats[fi],
+                                                  &props);
+            if (list1.drmFormatModifierCount != 0 ||
+                list2.drmFormatModifierCount != 0) {
+               fprintf(stderr,
+                       "FAIL [chip=%d fmt=%d]: advertised %u/%u DRM format "
+                       "modifiers for modifier-unsupported format\n",
+                       chips[ci], excluded_formats[fi],
+                       list1.drmFormatModifierCount,
+                       list2.drmFormatModifierCount);
+               failures++;
+            }
+         }
+
+         /* Positive control: R32_UINT GPU_TILED retains image atomics,
+          * whereas DRM_FORMAT_MOD_LINEAR omits them. */
+         {
+            VkDrmFormatModifierProperties2EXT mods2[8];
+            VkDrmFormatModifierPropertiesList2EXT list2 = {
+               .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
+               .drmFormatModifierCount = ARRAY_SIZE(mods2),
+               .pDrmFormatModifierProperties = mods2,
+            };
+            VkFormatProperties2 props = {
+               .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+               .pNext = &list2,
+            };
+            hk_GetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R32_UINT,
+                                                  &props);
+            bool saw_tiled_atomic = false, saw_linear = false;
+            for (uint32_t m = 0; m < list2.drmFormatModifierCount; ++m) {
+               if (mods2[m].drmFormatModifier == DRM_FORMAT_MOD_APPLE_GPU_TILED) {
+                  if (mods2[m].drmFormatModifierTilingFeatures &
+                      VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT)
+                     saw_tiled_atomic = true;
+               } else if (mods2[m].drmFormatModifier == DRM_FORMAT_MOD_LINEAR) {
+                  saw_linear = true;
+                  assert(!(mods2[m].drmFormatModifierTilingFeatures &
+                           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT));
+               }
+            }
+            assert(saw_tiled_atomic && saw_linear);
+         }
+
+         for (unsigned di = 0; di < ARRAY_SIZE(ds_formats); ++di) {
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+               .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            VkPhysicalDeviceImageFormatInfo2 info = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+               .pNext = &mod_info,
+               .format = ds_formats[di],
+               .type = VK_IMAGE_TYPE_2D,
+               .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            };
+            VkImageFormatProperties2 out = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            };
+            VkResult res =
+               hk_GetPhysicalDeviceImageFormatProperties2(phys, &info, &out);
+            if (res != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+               fprintf(stderr,
+                       "FAIL [chip=%d ds_fmt=%d]: DRM_FORMAT_MOD_LINEAR "
+                       "returned %d (maxMipLevels=%u maxArrayLayers=%u)\n",
+                       chips[ci], ds_formats[di], res,
+                       out.imageFormatProperties.maxMipLevels,
+                       out.imageFormatProperties.maxArrayLayers);
+               failures++;
+            }
+
+            mod_info.drmFormatModifier = DRM_FORMAT_MOD_APPLE_GPU_TILED;
+            res = hk_GetPhysicalDeviceImageFormatProperties2(phys, &info, &out);
+            assert(res == VK_SUCCESS);
+         }
+
+         /* Linear DRM modifier must report maxMipLevels=1, maxArrayLayers=1. */
+         {
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+               .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+               .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            VkPhysicalDeviceImageFormatInfo2 info = {
+               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+               .pNext = &mod_info,
+               .format = VK_FORMAT_R8G8B8A8_UNORM,
+               .type = VK_IMAGE_TYPE_2D,
+               .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+               .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+            };
+            VkImageFormatProperties2 out = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            };
+            VkResult res =
+               hk_GetPhysicalDeviceImageFormatProperties2(phys, &info, &out);
+            if (res != VK_SUCCESS ||
+                out.imageFormatProperties.maxMipLevels != 1 ||
+                out.imageFormatProperties.maxArrayLayers != 1 ||
+                out.imageFormatProperties.sampleCounts != VK_SAMPLE_COUNT_1_BIT) {
+               fprintf(stderr,
+                       "FAIL [chip=%d RGBA8 LINEAR mod]: res=%d maxMipLevels=%u "
+                       "maxArrayLayers=%u sampleCounts=0x%x\n",
+                       chips[ci], res, out.imageFormatProperties.maxMipLevels,
+                       out.imageFormatProperties.maxArrayLayers,
+                       out.imageFormatProperties.sampleCounts);
+               failures++;
+            }
+
+            /* Unknown modifier must return VK_ERROR_FORMAT_NOT_SUPPORTED. */
+            mod_info.drmFormatModifier = UINT64_C(0xdeadbeef);
+            res = hk_GetPhysicalDeviceImageFormatProperties2(phys, &info, &out);
+            if (res != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+               fprintf(stderr,
+                       "FAIL [chip=%d RGBA8 unknown mod]: returned %d instead "
+                       "of VK_ERROR_FORMAT_NOT_SUPPORTED\n",
+                       chips[ci], res);
+               failures++;
+            }
+
+            /* Missing modifier info struct must fail cleanly. */
+            info.pNext = NULL;
+            res = hk_GetPhysicalDeviceImageFormatProperties2(phys, &info, &out);
+            if (res != VK_ERROR_FORMAT_NOT_SUPPORTED) {
+               fprintf(stderr,
+                       "FAIL [chip=%d RGBA8 missing mod info]: returned %d\n",
+                       chips[ci], res);
+               failures++;
+            }
+         }
+      }
+
+      /* vkCreateImage guards on G17P (AGX3): must return an error instead of
+       * aborting inside AIL on 3-component NPOT or mipmapped/MSAA linear. */
+      pdev->dev.chip = AGX_CHIP_G17P;
+      pdev->dev.debug = 0;
+      pdev->dev.params.features = 0;
+      pdev->dev.params.num_dies = 1;
+
+      struct hk_instance *inst = calloc(1, sizeof(*inst));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      assert(inst && dev);
+      vk_object_base_init(NULL, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
+      inst->vk.base.client_visible = true;
+      list_inithead(&inst->vk.debug_utils.callbacks);
+      list_inithead(&inst->vk.debug_report.callbacks);
+      pdev->vk.instance = &inst->vk;
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      VkDevice device = hk_device_to_handle(dev);
+
+      VkSubresourceLayout plane0 = {.offset = 0, .size = 0, .rowPitch = 256};
+      VkImageDrmFormatModifierExplicitCreateInfoEXT exp_tiled = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+         .drmFormatModifier = DRM_FORMAT_MOD_APPLE_GPU_TILED,
+         .drmFormatModifierPlaneCount = 1,
+         .pPlaneLayouts = &plane0,
+      };
+      VkImageCreateInfo ci_rgb_exp = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &exp_tiled,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      VkImage img = VK_NULL_HANDLE;
+      VkResult res = hk_CreateImage(device, &ci_rgb_exp, NULL, &img);
+      assert(res == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      assert(img == VK_NULL_HANDLE);
+
+      const uint64_t tiled_only[] = {DRM_FORMAT_MOD_APPLE_GPU_TILED};
+      VkImageDrmFormatModifierListCreateInfoEXT list_tiled = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = ARRAY_SIZE(tiled_only),
+         .pDrmFormatModifiers = tiled_only,
+      };
+      VkImageCreateInfo ci_rgb_list = ci_rgb_exp;
+      ci_rgb_list.pNext = &list_tiled;
+      res = hk_CreateImage(device, &ci_rgb_list, NULL, &img);
+      assert(res != VK_SUCCESS && img == VK_NULL_HANDLE);
+
+      VkImageDrmFormatModifierExplicitCreateInfoEXT exp_linear = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+         .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+         .drmFormatModifierPlaneCount = 1,
+         .pPlaneLayouts = &plane0,
+      };
+      VkImageCreateInfo ci_lin_mip = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &exp_linear,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {64, 64, 1},
+         .mipLevels = 2,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      res = hk_CreateImage(device, &ci_lin_mip, NULL, &img);
+      assert(res == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      assert(img == VK_NULL_HANDLE);
+
+      const uint64_t linear_only[] = {DRM_FORMAT_MOD_LINEAR};
+      VkImageDrmFormatModifierListCreateInfoEXT list_linear = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = ARRAY_SIZE(linear_only),
+         .pDrmFormatModifiers = linear_only,
+      };
+      VkImageCreateInfo ci_lin_mip_list = ci_lin_mip;
+      ci_lin_mip_list.pNext = &list_linear;
+      res = hk_CreateImage(device, &ci_lin_mip_list, NULL, &img);
+      assert(res != VK_SUCCESS && img == VK_NULL_HANDLE);
+
+      VkImageCreateInfo ci_lin_msaa = ci_lin_mip;
+      ci_lin_msaa.mipLevels = 1;
+      ci_lin_msaa.samples = VK_SAMPLE_COUNT_4_BIT;
+      res = hk_CreateImage(device, &ci_lin_msaa, NULL, &img);
+      assert(res == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      assert(img == VK_NULL_HANDLE);
+
+      VkImageDrmFormatModifierExplicitCreateInfoEXT exp_unknown = exp_linear;
+      exp_unknown.drmFormatModifier = UINT64_C(0xdeadbeef);
+      VkImageCreateInfo ci_unknown = ci_lin_mip;
+      ci_unknown.mipLevels = 1;
+      ci_unknown.pNext = &exp_unknown;
+      res = hk_CreateImage(device, &ci_unknown, NULL, &img);
+      assert(res == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      assert(img == VK_NULL_HANDLE);
+
+      /* Mipmapped modifier list with LINEAR + GPU_TILED selects GPU_TILED. */
+      const uint64_t linear_and_tiled[] = {
+         DRM_FORMAT_MOD_LINEAR,
+         DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      };
+      VkImageDrmFormatModifierListCreateInfoEXT list_both = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+         .drmFormatModifierCount = ARRAY_SIZE(linear_and_tiled),
+         .pDrmFormatModifiers = linear_and_tiled,
+      };
+      VkImageCreateInfo ci_mip_both = ci_lin_mip;
+      ci_mip_both.pNext = &list_both;
+      res = hk_CreateImage(device, &ci_mip_both, NULL, &img);
+      assert(res == VK_SUCCESS && img != VK_NULL_HANDLE);
+      assert(hk_image_from_handle(img)->vk.drm_format_mod ==
+             DRM_FORMAT_MOD_APPLE_GPU_TILED);
+      hk_DestroyImage(device, img, NULL);
+
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&inst->vk.base);
+      pdev->vk.instance = NULL;
+      free(dev);
+      free(inst);
+
+      assert(failures == 0);
+   }
 
    free(pdev);
    return 0;
