@@ -3071,12 +3071,16 @@ test_linear_descriptor_pool_and_freelist(void)
    };
    assert(hk_AllocateDescriptorSets(dev, &alloc_one, &reused_h) == VK_SUCCESS);
    assert(flush_count == 0 && fence_count == 0);
+   struct hk_descriptor_set *reused = hk_descriptor_set_from_handle(reused_h);
+   assert(reused->pending_zero_len == set_stride);
+   hk_descriptor_set_flush_uncleaned(reused);
+   assert(reused->pending_zero_len == 0);
+   assert(flush_count == 0 && fence_count == 0);
    for (uint32_t b = 0; b < set_stride; ++b)
       assert(pool_mem[b] == 0);
    for (uint32_t b = set_stride; b < pool_bytes; ++b)
       assert(pool_mem[b] == 0x5a);
    e->dev.dev.chip = AGX_CHIP_G17C;
-   struct hk_descriptor_set *reused = hk_descriptor_set_from_handle(reused_h);
    assert(reused == s0 || reused == s1);
    assert(reused->addr == va.addr);
    assert(reused->update_seq == 0);
@@ -5432,8 +5436,8 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    }
 
    /* 2. Partial dirty_offset overlap: shrink dirty_offset to 64 B, allocate a
-    *    larger set (> 64 B), verify only [0, 64) is zeroed and tracked in
-    *    uncleaned_span while [64, size) keeps its virgin zero/sentinel state. */
+    *    larger set (> 64 B), verify [0, 64) is deferred in pending_zero_len
+    *    until bind/flush (leaving [64, size) in its virgin zero state). */
    pool->dirty_offset = 64;
    memset(pool_mem, 0x55, 64);
    memset(pool_mem + 64, 0, pool_size - 64);
@@ -5453,7 +5457,12 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    assert(hk_AllocateDescriptorSets(dev, &alloc_big, &ds) == VK_SUCCESS);
    struct hk_descriptor_set *big_set = hk_descriptor_set_from_handle(ds);
    assert(big_set->size > 64);
-   assert(big_set->uncleaned_span == hk_desc_uncleaned_pack(0, 64));
+   assert(big_set->pending_zero_len == 64);
+   assert(big_set->uncleaned_span == 0);
+   assert(flush_count == 0);
+   hk_descriptor_set_flush_uncleaned(big_set);
+   assert(big_set->pending_zero_len == 0);
+   assert(flush_count == 1 && flushes_cover(big_set->mapped_ptr, 64));
    for (uint32_t b = 0; b < 64; ++b)
       assert(((const uint8_t *)big_set->mapped_ptr)[b] == 0);
    assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
@@ -5520,9 +5529,13 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    assert(pool->linear_offset == 0);
    assert(pool->dirty_offset == dist_size);
    bo.size = pool_size;
-   /* Next plain set allocated at offset 0 must zero the rolled-back immutable bytes. */
+   /* Next plain set allocated at offset 0 defers zeroing of rolled-back
+    * immutable bytes into pending_zero_len and zeroes them on bind/flush. */
    assert(hk_AllocateDescriptorSets(dev, &alloc_plain, &ds) == VK_SUCCESS);
    struct hk_descriptor_set *clean_after_rb = hk_descriptor_set_from_handle(ds);
+   assert(clean_after_rb->pending_zero_len == clean_after_rb->size);
+   hk_descriptor_set_flush_uncleaned(clean_after_rb);
+   assert(clean_after_rb->pending_zero_len == 0);
    for (uint32_t b = 0; b < clean_after_rb->size; ++b)
       assert(((const uint8_t *)clean_after_rb->mapped_ptr)[b] == 0);
 
@@ -5617,10 +5630,12 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    reset_flushes();
    assert(hk_AllocateDescriptorSets(dev, &alloc_two_ubo, &ds) == VK_SUCCESS);
    struct hk_descriptor_set *tpl_set = hk_descriptor_set_from_handle(ds);
-   assert(tpl_set->uncleaned_span == hk_desc_uncleaned_pack(0, tpl_set->size));
+   assert(tpl_set->pending_zero_len == tpl_set->size);
+   assert(tpl_set->uncleaned_span == 0);
    assert(flush_count == 0);
    hk_UpdateDescriptorSetWithTemplate(
       dev, ds, vk_descriptor_update_template_to_handle(tpl), bi);
+   assert(tpl_set->pending_zero_len == 0);
    assert(tpl_set->uncleaned_span == 0);
    assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
    assert(flushes_cover(tpl_set->mapped_ptr, tpl_set->size));
@@ -5629,10 +5644,11 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    free(tpl);
 
    /* 8. Interleaved A, B, A writes in a single hk_UpdateDescriptorSets() call
-    *    where A starts with a partial pending uncleaned_span [0, 64) that
-    *    excludes binding 2 (>128 B away), and B is clean:
-    *    A's initial write + partial uncleaned_span flush on A->B, B flushes,
-    *    and the second write to A's distant binding 2 is also flushed. */
+    *    where A starts with a partial pending_zero_len [0, 64) that excludes
+    *    binding 2 (>128 B away), and B is clean:
+    *    A's initial write materializes [0, 64) into uncleaned_span and flushes
+    *    on A->B, B flushes, and the second write to A's distant binding 2 is
+    *    also flushed. */
    const VkDescriptorSetLayoutBinding aba_bs[] = {
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL},
       {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4, VK_SHADER_STAGE_ALL, NULL},
@@ -5655,8 +5671,8 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    assert(hk_AllocateDescriptorSets(dev, &alloc_two_ubo, &ds_b) == VK_SUCCESS);
    struct hk_descriptor_set *set_a = hk_descriptor_set_from_handle(ds_a);
    struct hk_descriptor_set *set_b = hk_descriptor_set_from_handle(ds_b);
-   assert(set_a->uncleaned_span == hk_desc_uncleaned_pack(0, 64));
-   assert(set_b->uncleaned_span == 0);
+   assert(set_a->pending_zero_len == 64 && set_a->uncleaned_span == 0);
+   assert(set_b->pending_zero_len == 0 && set_b->uncleaned_span == 0);
    hk_desc_clear_unfence_flush();
    reset_flushes();
    const VkWriteDescriptorSet aba[3] = {
@@ -6162,6 +6178,9 @@ test_agx3_hal300_and_g18g_pool_and_set_zeroing(void)
       assert(lin_pool->dirty_offset == sz0);
       assert(hk_AllocateDescriptorSets(dev, &ai_lin, &ds) == VK_SUCCESS);
       s = hk_descriptor_set_from_handle(ds);
+      assert(s->pending_zero_len == (expect_zero ? sz0 : 0));
+      hk_descriptor_set_flush_uncleaned(s);
+      assert(s->pending_zero_len == 0);
       for (uint32_t i = 0; i < sz0; ++i)
          assert(((const uint8_t *)s->mapped_ptr)[i] ==
                 (expect_zero ? 0 : 0x5a));
@@ -6350,6 +6369,9 @@ test_lazy_chunked_descriptor_pool(void)
       assert(pool_zero_mock.alloc_calls == allocs_before_reset);
       struct hk_descriptor_set *s8 = hk_descriptor_set_from_handle(sets[8]);
       assert(s8->mapped_ptr == ex0->mapped_ptr);
+      assert(s8->pending_zero_len == (expect_zero ? big_sz : 0));
+      hk_descriptor_set_flush_uncleaned(s8);
+      assert(s8->pending_zero_len == 0);
       for (uint32_t i = 0; i < big_sz; ++i)
          assert(((const uint8_t *)s8->mapped_ptr)[i] ==
                 (expect_zero ? 0 : 0x5a));
@@ -6612,6 +6634,406 @@ test_lazy_chunked_descriptor_pool(void)
    }
 }
 
+static void
+test_deferred_zero_full_cover_template_and_p56(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G16G, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   /* 1. Layout with an 8-byte inter-binding alignment hole (72B SAMPLED_IMAGE
+    *    at [0, 72), 8B hole at [72, 80), 16B UBO at [80, 96), 72B SAMPLER at
+    *    [96, 168), and 24B trailing HK_MIN_UBO_ALIGNMENT pad [168, 192)). */
+   const VkDescriptorSetLayoutBinding hole_bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+       NULL},
+      {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+       NULL},
+      {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+   };
+   struct hk_descriptor_set_layout *hole_l =
+      create_layout(e, 0, hole_bindings, ARRAY_SIZE(hole_bindings), NULL);
+   assert(hole_l->layout_id != 0);
+   assert(hole_l->pad_holes_complete);
+   assert(hole_l->pad_hole_count == 2);
+   assert(hole_l->pad_holes[0].offset == 72 && hole_l->pad_holes[0].size == 8);
+   assert(hole_l->pad_holes[1].offset == 168 && hole_l->pad_holes[1].size == 24);
+   assert(!hole_l->has_compute_storage_backing);
+
+   /* Graphics-only SSBO layout does not allocate compute storage_backings. */
+   const VkDescriptorSetLayoutBinding gfx_ssbo_b = {
+      0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
+   };
+   struct hk_descriptor_set_layout *gfx_ssbo_l =
+      create_layout(e, 0, &gfx_ssbo_b, 1, NULL);
+   assert(!gfx_ssbo_l->has_compute_storage_backing);
+
+   struct tpl_payload {
+      VkDescriptorImageInfo img;
+      VkDescriptorBufferInfo buf;
+      VkDescriptorImageInfo samp;
+   };
+   const VkDescriptorUpdateTemplateEntry full_entries[3] = {
+      {
+         .dstBinding = 2, .dstArrayElement = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .offset = offsetof(struct tpl_payload, samp),
+         .stride = sizeof(VkDescriptorImageInfo),
+      },
+      {
+         .dstBinding = 0, .dstArrayElement = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .offset = offsetof(struct tpl_payload, img),
+         .stride = sizeof(VkDescriptorImageInfo),
+      },
+      {
+         .dstBinding = 1, .dstArrayElement = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .offset = offsetof(struct tpl_payload, buf),
+         .stride = sizeof(VkDescriptorBufferInfo),
+      },
+   };
+   const VkDescriptorUpdateTemplateCreateInfo full_tpl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 3,
+      .pDescriptorUpdateEntries = full_entries,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = hk_descriptor_set_layout_to_handle(hole_l),
+   };
+   VkDescriptorUpdateTemplate full_tpl_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorUpdateTemplate(dev, &full_tpl_ci, NULL,
+                                            &full_tpl_h) == VK_SUCCESS);
+   struct vk_descriptor_update_template *full_tpl =
+      vk_descriptor_update_template_from_handle(full_tpl_h);
+   assert(full_tpl->driver_full_cover_layout_id == hole_l->layout_id);
+
+   /* Partial template (omitting binding 2) must NOT be marked full_cover. */
+   const VkDescriptorUpdateTemplateCreateInfo partial_tpl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 2,
+      .pDescriptorUpdateEntries = &full_entries[1],
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = hk_descriptor_set_layout_to_handle(hole_l),
+   };
+   VkDescriptorUpdateTemplate partial_tpl_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorUpdateTemplate(dev, &partial_tpl_ci, NULL,
+                                            &partial_tpl_h) == VK_SUCCESS);
+   struct vk_descriptor_update_template *partial_tpl =
+      vk_descriptor_update_template_from_handle(partial_tpl_h);
+   assert(partial_tpl->driver_full_cover_layout_id == 0);
+
+   /* Negative full_cover cases: immutable samplers, MUTABLE_EXT, variable count. */
+   VkSampler imm_s = hk_sampler_to_handle(&e->samplers_1p[0]);
+   const VkDescriptorSetLayoutBinding imm_b = {
+      0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &imm_s,
+   };
+   struct hk_descriptor_set_layout *imm_l = create_layout(e, 0, &imm_b, 1, NULL);
+   const VkDescriptorUpdateTemplateEntry imm_e = {
+      .dstBinding = 0, .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+   };
+   const VkDescriptorUpdateTemplateCreateInfo imm_tpl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 1,
+      .pDescriptorUpdateEntries = &imm_e,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = hk_descriptor_set_layout_to_handle(imm_l),
+   };
+   VkDescriptorUpdateTemplate imm_tpl_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorUpdateTemplate(dev, &imm_tpl_ci, NULL,
+                                            &imm_tpl_h) == VK_SUCCESS);
+   assert(vk_descriptor_update_template_from_handle(imm_tpl_h)
+             ->driver_full_cover_layout_id == 0);
+   vk_descriptor_update_template_unref(
+      &e->dev.vk, vk_descriptor_update_template_from_handle(imm_tpl_h));
+   vk_descriptor_set_layout_unref(&e->dev.vk, &imm_l->vk);
+
+   const VkDescriptorBindingFlags var_flag =
+      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo var_flags_ci = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindingFlags = &var_flag,
+   };
+   const VkDescriptorSetLayoutBinding var_b = {
+      0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4, VK_SHADER_STAGE_FRAGMENT_BIT,
+      NULL,
+   };
+   struct hk_descriptor_set_layout *var_l =
+      create_layout(e, 0, &var_b, 1, &var_flags_ci);
+   const VkDescriptorUpdateTemplateEntry var_e = {
+      .dstBinding = 0, .descriptorCount = 4,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+   };
+   const VkDescriptorUpdateTemplateCreateInfo var_tpl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 1,
+      .pDescriptorUpdateEntries = &var_e,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = hk_descriptor_set_layout_to_handle(var_l),
+   };
+   VkDescriptorUpdateTemplate var_tpl_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorUpdateTemplate(dev, &var_tpl_ci, NULL,
+                                            &var_tpl_h) == VK_SUCCESS);
+   assert(vk_descriptor_update_template_from_handle(var_tpl_h)
+             ->driver_full_cover_layout_id == 0);
+   vk_descriptor_update_template_unref(
+      &e->dev.vk, vk_descriptor_update_template_from_handle(var_tpl_h));
+   vk_descriptor_set_layout_unref(&e->dev.vk, &var_l->vk);
+
+   /* Set up a linear WB pool and prime dirty_offset. */
+   const VkDescriptorPoolCreateInfo lin_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = 0,
+      .maxSets = 0,
+   };
+   VkDescriptorPool pool_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(dev, &lin_ci, NULL, &pool_h) == VK_SUCCESS);
+   struct hk_descriptor_pool *pool = hk_descriptor_pool_from_handle(pool_h);
+   const size_t pool_size = 8192;
+   uint8_t *pool_mem = calloc(1, pool_size);
+   assert(pool_mem);
+   struct agx_va va = {.addr = UINT64_C(0x75000000), .size_B = pool_size};
+   struct agx_bo bo = {
+      .va = &va, .size = pool_size, .flags = AGX_BO_WRITEBACK,
+   };
+   pool->bo = &bo;
+   pool->mapped_ptr = pool_mem;
+
+   VkDescriptorSetLayout hole_h = hk_descriptor_set_layout_to_handle(hole_l);
+   const VkDescriptorSetAllocateInfo alloc_hole = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool_h,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &hole_h,
+   };
+   VkDescriptorSet ds = VK_NULL_HANDLE;
+
+   /* Build expected bytes via hk_UpdateDescriptorSets on a clean virgin set
+    * to prove full_cover + single_fast produces byte-identical output. */
+   const struct tpl_payload payload = {
+      .img = {.imageView = hk_image_view_to_handle(&e->views_1p[0]),
+              .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      .buf = {.buffer = hk_buffer_to_handle(&e->buffers[0]),
+              .offset = 0, .range = 256},
+      .samp = {.sampler = hk_sampler_to_handle(&e->samplers_1p[0])},
+   };
+   assert(hk_AllocateDescriptorSets(dev, &alloc_hole, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *ref_set = hk_descriptor_set_from_handle(ds);
+   const uint32_t hole_sz = ref_set->size;
+   assert(hole_sz == 192);
+   const VkWriteDescriptorSet ref_writes[3] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+       .pImageInfo = &payload.img},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       .pBufferInfo = &payload.buf},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds, .dstBinding = 2, .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+       .pImageInfo = &payload.samp},
+   };
+   hk_UpdateDescriptorSets(dev, 3, ref_writes, 0, NULL);
+   uint8_t expected[192];
+   memcpy(expected, ref_set->mapped_ptr, hole_sz);
+
+   /* 2. Full-cover template on recycled linear set:
+    *    - alloc defers zeroing (sentinel 0x5a untouched, 0 flushes)
+    *    - full_cover template zeroes both alignment holes, overwrites all
+    *      bindings byte-identically to reference, and emits 1 single flush. */
+   assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   assert(pool->dirty_offset == hole_sz);
+   memset(pool_mem, 0x5a, hole_sz);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &alloc_hole, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *fc_set = hk_descriptor_set_from_handle(ds);
+   assert(fc_set->pending_zero_len == hole_sz);
+   assert(fc_set->uncleaned_span == 0);
+   assert(flush_count == 0);
+   /* Confirm deferred: alloc did not touch the recycled bytes yet. */
+   assert(((const uint8_t *)fc_set->mapped_ptr)[0] == 0x5a);
+   assert(((const uint8_t *)fc_set->mapped_ptr)[72] == 0x5a);
+   hk_UpdateDescriptorSetWithTemplate(dev, ds, full_tpl_h, &payload);
+   assert(fc_set->pending_zero_len == 0);
+   assert(fc_set->uncleaned_span == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(flushes_cover(fc_set->mapped_ptr, hole_sz));
+   assert(memcmp(fc_set->mapped_ptr, expected, hole_sz) == 0);
+   /* Both alignment holes [72, 80) and [168, 192) are zeroed. */
+   for (uint32_t b = 72; b < 80; ++b)
+      assert(((const uint8_t *)fc_set->mapped_ptr)[b] == 0);
+   for (uint32_t b = 168; b < 192; ++b)
+      assert(((const uint8_t *)fc_set->mapped_ptr)[b] == 0);
+   hk_desc_drain_flush_fence();
+
+   /* 2b. Compatible-but-distinct layout has a different layout_id (no ABA):
+    *     updating a set allocated with hole_l2 using full_tpl does not rely on
+    *     hole_l's full_cover_layout_id and still materializes zeroes cleanly. */
+   struct hk_descriptor_set_layout *hole_l2 =
+      create_layout(e, 0, hole_bindings, ARRAY_SIZE(hole_bindings), NULL);
+   assert(hole_l2->layout_id != 0 && hole_l2->layout_id != hole_l->layout_id);
+   VkDescriptorSetLayout hole_h2 = hk_descriptor_set_layout_to_handle(hole_l2);
+   const VkDescriptorSetAllocateInfo alloc_hole2 = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool_h,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &hole_h2,
+   };
+   assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   memset(pool_mem, 0x5a, hole_sz);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &alloc_hole2, &ds) == VK_SUCCESS);
+   hk_UpdateDescriptorSetWithTemplate(dev, ds, full_tpl_h, &payload);
+   assert(memcmp(hk_descriptor_set_from_handle(ds)->mapped_ptr, expected,
+                 hole_sz) == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   hk_desc_drain_flush_fence();
+   vk_descriptor_set_layout_unref(&e->dev.vk, &hole_l2->vk);
+
+   /* 3. Partial template on recycled linear set materializes full zeroes so
+    *    unwritten binding 2 [96, 168) is zeroed (no stale 0x5a bytes). */
+   assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   memset(pool_mem, 0x5a, hole_sz);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &alloc_hole, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *pt_set = hk_descriptor_set_from_handle(ds);
+   assert(pt_set->pending_zero_len == hole_sz);
+   hk_UpdateDescriptorSetWithTemplate(dev, ds, partial_tpl_h, &payload);
+   assert(pt_set->pending_zero_len == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(flushes_cover(pt_set->mapped_ptr, hole_sz));
+   assert(memcmp(pt_set->mapped_ptr, expected, 96) == 0);
+   for (uint32_t b = 96; b < hole_sz; ++b)
+      assert(((const uint8_t *)pt_set->mapped_ptr)[b] == 0);
+   hk_desc_drain_flush_fence();
+
+   /* 4. Multi-entry non-full_cover template on a clean virgin set coalesces
+    *    adjacent entries into a single dc civac flush. */
+   assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   pool->dirty_offset = 0;
+   memset(pool_mem, 0, pool_size);
+   assert(hk_AllocateDescriptorSets(dev, &alloc_hole, &ds) == VK_SUCCESS);
+   struct hk_descriptor_set *clean_set = hk_descriptor_set_from_handle(ds);
+   assert(clean_set->pending_zero_len == 0 && clean_set->uncleaned_span == 0);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   hk_UpdateDescriptorSetWithTemplate(dev, ds, partial_tpl_h, &payload);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(flushes_cover(clean_set->mapped_ptr, 96));
+   hk_desc_drain_flush_fence();
+
+   /* 5. vkCopyDescriptorSets reading from a never-updated recycled srcSet with
+    *    pending_zero_len > 0 materializes zeroes (never copies stale 0x5a). */
+   assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+   pool->dirty_offset = hole_sz * 2;
+   memset(pool_mem, 0x5a, hole_sz * 2);
+   VkDescriptorSetLayout two_hole[2] = {hole_h, hole_h};
+   VkDescriptorSet copy_pair[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   const VkDescriptorSetAllocateInfo alloc_pair = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool_h,
+      .descriptorSetCount = 2,
+      .pSetLayouts = two_hole,
+   };
+   assert(hk_AllocateDescriptorSets(dev, &alloc_pair, copy_pair) == VK_SUCCESS);
+   struct hk_descriptor_set *src_uninit = hk_descriptor_set_from_handle(copy_pair[0]);
+   struct hk_descriptor_set *dst_uninit = hk_descriptor_set_from_handle(copy_pair[1]);
+   assert(src_uninit->pending_zero_len == hole_sz);
+   assert(dst_uninit->pending_zero_len == hole_sz);
+   const VkCopyDescriptorSet cp = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = copy_pair[0], .srcBinding = 1,
+      .dstSet = copy_pair[1], .dstBinding = 1,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &cp);
+   assert(src_uninit->pending_zero_len == 0 && dst_uninit->pending_zero_len == 0);
+   for (uint32_t b = 0; b < hole_sz; ++b) {
+      assert(((const uint8_t *)src_uninit->mapped_ptr)[b] == 0);
+      assert(((const uint8_t *)dst_uninit->mapped_ptr)[b] == 0);
+   }
+   hk_desc_drain_flush_fence();
+
+   /* 6. Pool-batched alloc_id uniqueness across >1024 allocations and 2 pools. */
+   VkDescriptorPool pool2_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(dev, &lin_ci, NULL, &pool2_h) == VK_SUCCESS);
+   struct hk_descriptor_pool *pool2 = hk_descriptor_pool_from_handle(pool2_h);
+   uint8_t *pool2_mem = calloc(1, pool_size);
+   assert(pool2_mem);
+   struct agx_va va2 = {.addr = UINT64_C(0x76000000), .size_B = pool_size};
+   struct agx_bo bo2 = {.va = &va2, .size = pool_size};
+   pool2->bo = &bo2;
+   pool2->mapped_ptr = pool2_mem;
+
+   uint64_t prev_id1 = 0, prev_id2 = 0;
+   const VkDescriptorSetAllocateInfo alloc_p2 = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool2_h,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &hole_h,
+   };
+   for (unsigned iter = 0; iter < 1100; ++iter) {
+      assert(hk_ResetDescriptorPool(dev, pool_h, 0) == VK_SUCCESS);
+      assert(hk_AllocateDescriptorSets(dev, &alloc_hole, &ds) == VK_SUCCESS);
+      uint64_t id1 = hk_descriptor_set_from_handle(ds)->alloc_id;
+      assert(id1 != 0 && id1 > prev_id1);
+      prev_id1 = id1;
+      if (iter < 10) {
+         assert(hk_ResetDescriptorPool(dev, pool2_h, 0) == VK_SUCCESS);
+         assert(hk_AllocateDescriptorSets(dev, &alloc_p2, &ds) == VK_SUCCESS);
+         uint64_t id2 = hk_descriptor_set_from_handle(ds)->alloc_id;
+         assert(id2 != 0 && id2 > prev_id2 && id2 != id1);
+         prev_id2 = id2;
+      }
+   }
+
+   /* 7. get_storage_buffer_address short-circuit caches qcopy_gpu_bound_demoted
+    *    once mem->qcopy_gpu_conflict_demoted is set. */
+   struct hk_device_memory qmem = {0};
+   vk_object_base_init(&e->dev.vk, &qmem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   qmem.qcopy_gpu_conflict_demoted = true;
+   struct hk_buffer qbuf = {0};
+   vk_object_base_init(&e->dev.vk, &qbuf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   qbuf.vk.size = 4096;
+   qbuf.vk.device_address = UINT64_C(0x90000000);
+   qbuf.qcopy_dst_mem = &qmem;
+   assert(!qbuf.qcopy_gpu_bound_demoted);
+   const VkDescriptorBufferInfo qbi = {
+      .buffer = hk_buffer_to_handle(&qbuf), .offset = 0, .range = 256,
+   };
+   const VkWriteDescriptorSet qw = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .pBufferInfo = &qbi,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &qw, 0, NULL);
+   assert(qbuf.qcopy_gpu_bound_demoted);
+   vk_object_base_finish(&qbuf.vk.base);
+   vk_object_base_finish(&qmem.vk.base);
+
+   pool2->bo = NULL;
+   pool2->mapped_ptr = NULL;
+   hk_DestroyDescriptorPool(dev, pool2_h, NULL);
+   free(pool2_mem);
+   pool->bo = NULL;
+   pool->mapped_ptr = NULL;
+   hk_DestroyDescriptorPool(dev, pool_h, NULL);
+   free(pool_mem);
+   vk_descriptor_update_template_unref(&e->dev.vk, full_tpl);
+   vk_descriptor_update_template_unref(&e->dev.vk, partial_tpl);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &gfx_ssbo_l->vk);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &hole_l->vk);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6707,6 +7129,7 @@ main(int argc, char **argv)
    test_cs_image_bloom_tracking();
    test_agx3_hal300_and_g18g_pool_and_set_zeroing();
    test_lazy_chunked_descriptor_pool();
+   test_deferred_zero_full_cover_template_and_p56();
    printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

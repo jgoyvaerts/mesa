@@ -209,6 +209,12 @@ struct hk_descriptor_pool {
     * initialized and drained on destruction. */
    bool recycle_sets;
 
+   /* Pool-local cursor into a globally-unique disjoint batch of allocation IDs
+    * reserved from dev->next_desc_set_alloc_id (externally synchronized with
+    * the pool). Avoids per-allocation atomic RMWs across all pools. */
+   uint64_t next_alloc_id;
+   uint64_t alloc_id_limit;
+
    /* True if created with VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT. */
    bool update_after_bind;
 };
@@ -229,6 +235,10 @@ struct hk_storage_backing {
 #define HK_VS_IMG_ALIAS_NONE   0ULL
 #define HK_VS_IMG_ALIAS_UNSAFE UINT64_MAX
 
+/* Sentinel in hk_descriptor_set::pending_zero_len while a concurrent bind or
+ * copy-source reader is materializing deferred allocation-time zeroes. */
+#define HK_DESC_PENDING_ZERO_IN_PROGRESS UINT32_MAX
+
 /* Monotonic plane addresses for late image bindings. Zero terminates a
  * short list. Losing detail never invalidates the coarser Bloom filter. */
 struct hk_sync_img_vas {
@@ -242,26 +252,45 @@ struct hk_descriptor_set {
    /* Link in hk_descriptor_pool::sets */
    struct list_head link;
 
+   /* Fields unconditionally initialized on every allocation/recycle. */
    struct hk_descriptor_set_layout *layout;
    void *mapped_ptr;
    uint64_t addr;
-   uint32_t size;
-   /* Monotonic atomic update counter incremented on every descriptor write or
-    * copy into this set, so command-buffer root retention detects in-place
-    * descriptor updates. */
-   uint32_t update_seq;
    /* Unique non-zero allocation ID assigned on allocation/recycle and cleared
     * to 0 on destroy or pool reset so submit-time deferred UAB resolution and
     * caching reject recycled or invalidated sets. */
    uint64_t alloc_id;
-   /* Monotonic compute-visible image bloom and seqlock-style writer/generation
-    * counters for UPDATE_AFTER_BIND descriptor sets, read at submit time with
-    * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs. */
-   uint64_t uab_cs_img_bloom;
-   uint64_t uab_cs_img_gen;
-   uint32_t uab_cs_img_writers;
-   struct hk_sync_img_vas uab_cs_img_vas;
-   bool uab_cs_img_unsafe;
+   /* Packed [start, end) byte span (start | ((uint64_t)end << 32)) of
+    * CPU-cached set bytes zeroed or initialized with immutable samplers at
+    * allocation time and deferred out of hk_AllocateDescriptorSets() so the
+    * immediately following descriptor update coalesces them into a single
+    * dc civac pass (or vkCmdBindDescriptorSets() evicts them if never updated).
+    * Zero when no deferred bytes remain. */
+   uint64_t uncleaned_span;
+   /* Optional CPU provenance, for ordinary single-element storage bindings. */
+   struct hk_storage_backing *storage_backings;
+   uint64_t *dynamic_buffer_sizes;
+   uint32_t size;
+   /* Deferred allocation-time zero prefix [0, pending_zero_len) on recycled
+    * non-UAB linear pool sets without immutable samplers. Skipped completely
+    * when a full-coverage template overwrites the entire set; materialized
+    * before partial updates, copies, or command-buffer binds.
+    * HK_DESC_PENDING_ZERO_IN_PROGRESS serializes concurrent binds/copies. */
+   uint32_t pending_zero_len;
+   /* Allocated element capacity of storage_backings for reuse across pool resets. */
+   uint32_t storage_backing_cap;
+   /* True if the pool or layout permits update-after-bind / update-while-pending. */
+   bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
+
+   /* --- Start of compact zero-on-recycle region --- */
+   /* Monotonic atomic update counter incremented on every descriptor write or
+    * copy into this set, so command-buffer root retention detects in-place
+    * descriptor updates. */
+   uint32_t update_seq;
 
    /* Seqlock pair for concurrent non-dynamic UBO/SSBO descriptor writes and
     * copies: writers increment buf_update_writers and buf_update_gen before
@@ -295,47 +324,17 @@ struct hk_descriptor_set {
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
    uint64_t cs_storage_img_alias_state;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
-   /* Bracket publication of vertex image summaries for late bindings. */
-   uint32_t uab_vs_img_writers;
-   uint32_t uab_vs_img_gen;
-   struct hk_sync_img_vas uab_vs_img_vas;
-   /* Submit-time deferred tracking of storage images written to a compute-
-    * visible UAB descriptor set (layout->has_uab_cs_images). Bracketed by
-    * uab_cs_storage_img_writers (SEQ_CST) so queue submit can verify no
-    * concurrent host update is in flight and read a complete monotonic
-    * union of all storage images written to this set allocation. */
-   uint64_t uab_cs_storage_img_bloom;
-   uint32_t uab_cs_storage_img_writers;
-   uint32_t uab_cs_storage_img_gen;
-   struct hk_sync_img_vas uab_cs_storage_img_vas;
-   bool uab_cs_storage_img_unsafe;
-   /* Allocated element capacity of storage_backings for reuse across pool resets. */
-   uint32_t storage_backing_cap;
-   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
-    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
-    * render attachments). */
-   uint64_t gfx_img_view_bloom;
-   const struct vk_image *gfx_att_imgs[8];
-   uint8_t gfx_att_img_count;
    bool gfx_img_view_unsafe;
-   /* True if the pool or layout permits update-after-bind / update-while-pending. */
-   bool update_after_bind;
-   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
-    * BO and cache maintenance ops are available, so descriptor writes evict
-    * written lines out of CPU L2 (dc civac) before GPU consumption. */
-   bool cpu_cached;
-   /* Packed [start, end) byte span (start | ((uint64_t)end << 32)) of
-    * CPU-cached set bytes zeroed or initialized with immutable samplers at
-    * allocation time and deferred out of hk_AllocateDescriptorSets() so the
-    * immediately following descriptor update coalesces them into a single
-    * dc civac pass (or vkCmdBindDescriptorSets() evicts them if never updated).
-    * Zero when no deferred bytes remain. */
-   uint64_t uncleaned_span;
+   uint8_t gfx_att_img_count;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
@@ -350,11 +349,34 @@ struct hk_descriptor_set {
    /* Atomic monotonic HK_BORDER_SAMPLER_* bitmask of emulated border samplers
     * written, initialized, or copied into this set. */
    uint8_t border_sampler_flags;
+   /* --- End of compact zero-on-recycle region --- */
 
-   /* Optional CPU provenance, for ordinary single-element storage bindings. */
-   struct hk_storage_backing *storage_backings;
+   /* Monotonic compute/vertex image blooms, plane-VA provenance lists, and
+    * seqlock-style writer/generation counters for UPDATE_AFTER_BIND descriptor
+    * sets, read at submit time with SEQ_CST bracketing.
+    * Zeroed on recycle only when transitioning from or to a UAB set. */
+   uint64_t uab_cs_img_bloom;
+   uint64_t uab_cs_img_gen;
+   uint32_t uab_cs_img_writers;
+   struct hk_sync_img_vas uab_cs_img_vas;
+   bool uab_cs_img_unsafe;
+   /* Bracket publication of vertex image summaries for late bindings. */
+   uint32_t uab_vs_img_writers;
+   uint32_t uab_vs_img_gen;
+   struct hk_sync_img_vas uab_vs_img_vas;
+   /* Submit-time deferred tracking of storage images written to a compute-
+    * visible UAB descriptor set (layout->has_uab_cs_images). Bracketed by
+    * uab_cs_storage_img_writers (SEQ_CST) so queue submit can verify no
+    * concurrent host update is in flight and read a complete monotonic
+    * union of all storage images written to this set allocation. */
+   uint64_t uab_cs_storage_img_bloom;
+   uint32_t uab_cs_storage_img_writers;
+   uint32_t uab_cs_storage_img_gen;
+   struct hk_sync_img_vas uab_cs_storage_img_vas;
+   bool uab_cs_storage_img_unsafe;
 
-   uint64_t *dynamic_buffer_sizes;
+   /* Only entries [0, gfx_att_img_count) are valid; no recycle zero needed. */
+   const struct vk_image *gfx_att_imgs[8];
 
    struct hk_buffer_address dynamic_buffers[];
 };
@@ -408,9 +430,14 @@ hk_desc_uncleaned_pack(uint32_t start, uint32_t end)
    return start < end ? ((uint64_t)start | ((uint64_t)end << 32)) : 0;
 }
 
+void hk_descriptor_set_materialize_zero_concurrent(
+   struct hk_descriptor_set *set);
+
 static inline void
 hk_descriptor_set_flush_uncleaned(struct hk_descriptor_set *set)
 {
+   if (unlikely(__atomic_load_n(&set->pending_zero_len, __ATOMIC_ACQUIRE) != 0))
+      hk_descriptor_set_materialize_zero_concurrent(set);
    if (likely(!__atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED)))
       return;
    const uint64_t span =

@@ -30,8 +30,10 @@
 #include "util/cache_ops.h"
 #include "util/log.h"
 #include "util/u_debug.h"
+#include "vk_common_entrypoints.h"
 
 #include <inttypes.h>
+#include <sched.h>
 
 _Thread_local bool hk_desc_flush_fence_pending;
 
@@ -1329,7 +1331,7 @@ hk_descriptor_set_mark_minmax(struct hk_descriptor_set *set)
    }
 }
 
-static bool
+static ALWAYS_INLINE bool
 write_sampled_image_view_desc_single_fast(struct hk_descriptor_set *set,
                                           const VkDescriptorImageInfo *info,
                                           uint32_t binding, uint32_t elem,
@@ -1340,8 +1342,7 @@ write_sampled_image_view_desc_single_fast(struct hk_descriptor_set *set,
       return false;
 
    const unsigned generation = layout->descriptor_generation;
-   if (unlikely((generation != 9 && generation != 10) ||
-                descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER))
+   if (unlikely(generation != 9 && generation != 10))
       return false;
 
    const struct hk_descriptor_set_binding_layout *binding_layout =
@@ -1350,6 +1351,40 @@ write_sampled_image_view_desc_single_fast(struct hk_descriptor_set *set,
                 (layout->has_update_after_bind &&
                  binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)))
       return false;
+
+   if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+      const struct hk_sampler *sampler = NULL;
+      if (binding_layout->immutable_samplers)
+         sampler = binding_layout->immutable_samplers[elem];
+      else if (info->sampler != VK_NULL_HANDLE)
+         sampler = hk_sampler_from_handle(info->sampler);
+      if (unlikely(!sampler || sampler->has_border ||
+                   sampler->minmax_flags != 0 || sampler->plane_count != 1 ||
+                   !sampler->planes[0].hw ||
+                   sampler->planes[0].hw->index >= (1 << 12)))
+         return false;
+
+      struct hk_native_texture_descriptor null_tex;
+      if (unlikely(!hk_set_null_native_texture(generation, &null_tex)))
+         return false;
+
+      uint32_t available = 0;
+      uint8_t *dst =
+         binding_layout->stride
+            ? desc_ubo_data(set, binding, elem, &available)
+            : NULL;
+      if (likely(available >= sizeof(struct hk_sampled_image_descriptor))) {
+         size_t written;
+         bool ok = write_sampled_image_view_desc_agx3_single(
+            generation, layout->native_sampler_indices,
+            layout->border_swizzle_from_image, NULL, sampler, descriptor_type,
+            &null_tex, dst, available, &written);
+         assert(ok);
+         (void)ok;
+         return true;
+      }
+      return available == 0;
+   }
 
    const VkShaderStageFlags stages = binding_layout->stage_flags;
    if (unlikely((layout->has_uab_cs_images &&
@@ -2707,6 +2742,59 @@ hk_desc_flush_binding_range(struct hk_desc_flush_batch *batch,
    hk_desc_flush_range(batch, set, dst, (size_t)MIN2((uint64_t)available, span));
 }
 
+void
+hk_descriptor_set_materialize_zero_concurrent(struct hk_descriptor_set *set)
+{
+   if (!set)
+      return;
+   for (;;) {
+      uint32_t cur =
+         __atomic_load_n(&set->pending_zero_len, __ATOMIC_ACQUIRE);
+      if (cur == 0)
+         return;
+      if (cur == HK_DESC_PENDING_ZERO_IN_PROGRESS) {
+         sched_yield();
+         continue;
+      }
+      if (__atomic_compare_exchange_n(&set->pending_zero_len, &cur,
+                                      HK_DESC_PENDING_ZERO_IN_PROGRESS, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         if (set->mapped_ptr) {
+            const uint32_t clamped = MIN2(cur, set->size);
+            if (clamped > 0) {
+               memset(set->mapped_ptr, 0, clamped);
+               if (set->cpu_cached)
+                  util_flush_inval_range(set->mapped_ptr, clamped);
+            }
+         }
+         __atomic_store_n(&set->pending_zero_len, 0, __ATOMIC_RELEASE);
+         return;
+      }
+   }
+}
+
+static inline void
+hk_descriptor_set_materialize_zero_exclusive(struct hk_descriptor_set *set)
+{
+   const uint32_t zlen =
+      __atomic_load_n(&set->pending_zero_len, __ATOMIC_RELAXED);
+   if (likely(zlen == 0))
+      return;
+   assert(zlen != HK_DESC_PENDING_ZERO_IN_PROGRESS);
+   __atomic_store_n(&set->pending_zero_len, 0, __ATOMIC_RELAXED);
+   if (!set->mapped_ptr)
+      return;
+   const uint32_t clamped = MIN2(zlen, set->size);
+   if (clamped == 0)
+      return;
+   memset(set->mapped_ptr, 0, clamped);
+   if (set->cpu_cached) {
+      assert(__atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED) == 0);
+      __atomic_store_n(&set->uncleaned_span,
+                       hk_desc_uncleaned_pack(0, clamped), __ATOMIC_RELAXED);
+   }
+}
+
 static inline void
 hk_desc_flush_uncleaned_into_batch(struct hk_desc_flush_batch *batch,
                                    struct hk_descriptor_set *set)
@@ -2875,6 +2963,12 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
        * memmove when copying within the same set so overlapping ranges do
        * not trigger undefined behaviour.
        */
+      if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
+         hk_descriptor_set_materialize_zero_exclusive(dst);
+         if (unlikely(__atomic_load_n(&src->pending_zero_len,
+                                      __ATOMIC_ACQUIRE) != 0))
+            hk_descriptor_set_materialize_zero_concurrent(src);
+      }
       if (dst_binding_layout->stride > 0 &&
           dst_binding_layout->stride == src_binding_layout->stride) {
          uint32_t dst_max_size, src_max_size;
@@ -3318,6 +3412,11 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       if (write->descriptorCount == 0 || !set || !set->layout ||
           write->dstBinding >= set->layout->binding_count)
          continue;
+
+      if (unlikely(!vk_descriptor_type_is_dynamic(write->descriptorType) &&
+                   __atomic_load_n(&set->pending_zero_len, __ATOMIC_RELAXED) !=
+                      0))
+         hk_descriptor_set_materialize_zero_exclusive(set);
 
       if (set->storage_backings &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
@@ -4062,6 +4161,11 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         if (likely(write->descriptorCount == 1 && write->pImageInfo != NULL) &&
+             likely(write_sampled_image_view_desc_single_fast(
+                &set, write->pImageInfo, write->dstBinding,
+                write->dstArrayElement, write->descriptorType)))
+            break;
          write_sampled_image_view_desc_array(
             &set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
@@ -4213,15 +4317,19 @@ hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_set *set, bool recycle,
                           bool free_vma)
 {
-   __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
-   if (set->update_after_bind ||
-       (set->layout &&
-        hk_descriptor_set_layout_allows_update_after_bind(set->layout))) {
+   const bool is_uab =
+      set->update_after_bind ||
+      (set->layout &&
+       hk_descriptor_set_layout_allows_update_after_bind(set->layout));
+   if (unlikely(is_uab)) {
+      __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
       __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
       __atomic_add_fetch(&set->buf_update_gen, 1, __ATOMIC_SEQ_CST);
       __atomic_add_fetch(&set->uab_vs_img_gen, 1, __ATOMIC_SEQ_CST);
       __atomic_add_fetch(&set->uab_cs_storage_img_gen, 1, __ATOMIC_SEQ_CST);
       hk_uab_bump_both_gens(dev);
+   } else {
+      __atomic_store_n(&set->alloc_id, 0, __ATOMIC_RELAXED);
    }
 
    list_del(&set->link);
@@ -4927,6 +5035,27 @@ hk_descriptor_pool_free(struct hk_descriptor_pool *pool, uint64_t addr,
    assert(!"descriptor set address not found in any pool chunk");
 }
 
+#define HK_DESC_ALLOC_ID_BATCH UINT64_C(1024)
+
+static inline uint64_t
+hk_descriptor_pool_next_alloc_id(struct hk_device *dev,
+                                 struct hk_descriptor_pool *pool)
+{
+   if (unlikely(pool->next_alloc_id >= pool->alloc_id_limit)) {
+      uint64_t base = __atomic_fetch_add(&dev->next_desc_set_alloc_id,
+                                         HK_DESC_ALLOC_ID_BATCH,
+                                         __ATOMIC_RELAXED);
+      uint64_t limit = base + HK_DESC_ALLOC_ID_BATCH;
+      if (unlikely(base == 0))
+         base = 1;
+      if (unlikely(limit == 0))
+         limit = UINT64_MAX;
+      pool->next_alloc_id = base;
+      pool->alloc_id_limit = limit;
+   }
+   return pool->next_alloc_id++;
+}
+
 static VkResult
 hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
                          struct hk_descriptor_set_layout *layout,
@@ -4942,11 +5071,15 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    struct hk_storage_backing *reused_backings = NULL;
    uint32_t reused_backings_cap = 0;
+   bool recycled = false;
+   bool was_uab = false;
 
    if (layout->vk.dynamic_descriptor_count == 0 && pool->recycle_sets &&
        !list_is_empty(&pool->free_sets)) {
+      recycled = true;
       set = list_first_entry(&pool->free_sets, struct hk_descriptor_set, link);
       list_del(&set->link);
+      was_uab = set->update_after_bind;
       if (layout->has_compute_storage_backing && set->storage_backings &&
           set->storage_backing_cap >= layout->binding_count) {
          reused_backings = set->storage_backings;
@@ -4969,8 +5102,12 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       } else {
          set->base.client_visible = false;
       }
-      memset(&set->link, 0,
-             sizeof(*set) - offsetof(struct hk_descriptor_set, link));
+      memset(&set->update_seq, 0,
+             offsetof(struct hk_descriptor_set, uab_cs_img_bloom) -
+                offsetof(struct hk_descriptor_set, update_seq));
+      set->dynamic_buffer_sizes = NULL;
+      set->uncleaned_span = 0;
+      set->pending_zero_len = 0;
    } else {
       size_t dyn_bytes = 0;
       size_t size64_bytes = 0;
@@ -5043,6 +5180,9 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
        * object that has since been destroyed.  All-zero reads as the reserved
        * null texture / heap index 0, which is bound and safe.
        */
+   } else {
+      set->addr = 0;
+      set->mapped_ptr = NULL;
    }
 
    if (!hk_descriptor_pool_hold_layout(pool, layout)) {
@@ -5053,17 +5193,21 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    set->layout = layout;
    set->buf_written_end_valid = true;
    set->buf_written_end = 0;
-   uint64_t alloc_id =
-      __atomic_add_fetch(&dev->next_desc_set_alloc_id, 1, __ATOMIC_SEQ_CST);
-   if (unlikely(alloc_id == 0))
-      alloc_id =
-         __atomic_add_fetch(&dev->next_desc_set_alloc_id, 1, __ATOMIC_SEQ_CST);
-   __atomic_store_n(&set->alloc_id, alloc_id, __ATOMIC_SEQ_CST);
    pool->has_dynamic_sets |= layout->vk.dynamic_descriptor_count > 0;
    set->update_after_bind =
       pool->update_after_bind ||
       hk_descriptor_set_layout_allows_update_after_bind(layout);
    pool->has_uab_sets |= set->update_after_bind;
+   if (unlikely(recycled && (was_uab || set->update_after_bind))) {
+      memset(&set->uab_cs_img_bloom, 0,
+             offsetof(struct hk_descriptor_set, gfx_att_imgs) -
+                offsetof(struct hk_descriptor_set, uab_cs_img_bloom));
+   }
+   const uint64_t alloc_id = hk_descriptor_pool_next_alloc_id(dev, pool);
+   if (unlikely(set->update_after_bind))
+      __atomic_store_n(&set->alloc_id, alloc_id, __ATOMIC_SEQ_CST);
+   else
+      __atomic_store_n(&set->alloc_id, alloc_id, __ATOMIC_RELAXED);
    set->cpu_cached = cpu_cached;
 
    /* Record what backs each ordinary compute-visible storage buffer binding on
@@ -5086,15 +5230,27 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    /* Fresh linear AGX3 pool chunks are zeroed and evicted upfront by
     * AGX_BO_ZERO_ON_REUSE. After a non-UAB hk_ResetDescriptorPool(), each
-    * chunk's dirty_offset records the high-water mark of recycled bytes so we
-    * zero only ranges overlapping [0, dirty_offset) on demand here (keeping
-    * lines L1-hot for the immediately following descriptor update) instead of
-    * bulk-zeroing and evicting the whole pool at reset time. */
-   if (zero_len > 0)
-      memset(set->mapped_ptr, 0, zero_len);
-
+    * chunk's dirty_offset records the high-water mark of recycled bytes.
+    * For recycled non-UAB linear sets without immutable samplers, defer the
+    * memset into pending_zero_len so an immediately following full-coverage
+    * vkUpdateDescriptorSetWithTemplate() overwrites the set directly without
+    * dead zeroing (and partial updates, copies, or binds materialize zeroes
+    * before any GPU or CPU read). */
+   static_assert(HK_MAX_DESCRIPTOR_SET_SIZE < HK_DESC_PENDING_ZERO_IN_PROGRESS,
+                 "pending_zero_len sentinel cannot collide with valid set size");
+   const bool defer_zero =
+      zero_len > 0 && zero_len < HK_DESC_PENDING_ZERO_IN_PROGRESS &&
+      pool->linear && !set->update_after_bind &&
+      !layout->has_immutable_samplers;
    uint32_t uncleaned_start = 0;
-   uint32_t uncleaned_end = set->cpu_cached ? zero_len : 0;
+   uint32_t uncleaned_end = 0;
+   if (defer_zero) {
+      __atomic_store_n(&set->pending_zero_len, zero_len, __ATOMIC_RELAXED);
+   } else if (zero_len > 0) {
+      memset(set->mapped_ptr, 0, zero_len);
+      if (set->cpu_cached)
+         uncleaned_end = zero_len;
+   }
 
    if (unlikely(layout->has_minmax_immutable_sampler))
       hk_descriptor_set_mark_minmax(set);
@@ -5341,12 +5497,14 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
       bump_uab |= pool->has_uab_sets;
       list_for_each_entry(struct hk_descriptor_set, set, &pool->sets, link) {
-         __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
-         if (bump_uab) {
+         if (unlikely(bump_uab)) {
+            __atomic_store_n(&set->alloc_id, 0, __ATOMIC_SEQ_CST);
             __atomic_fetch_add(&set->uab_cs_img_gen, 1, __ATOMIC_SEQ_CST);
             __atomic_add_fetch(&set->buf_update_gen, 1, __ATOMIC_SEQ_CST);
             __atomic_add_fetch(&set->uab_vs_img_gen, 1, __ATOMIC_SEQ_CST);
             __atomic_add_fetch(&set->uab_cs_storage_img_gen, 1, __ATOMIC_SEQ_CST);
+         } else {
+            __atomic_store_n(&set->alloc_id, 0, __ATOMIC_RELAXED);
          }
       }
       /* Nothing of a set has to end now, so leave the objects alone. */
@@ -5444,7 +5602,187 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    return VK_SUCCESS;
 }
 
+struct hk_byte_span {
+   uint32_t start;
+   uint32_t end;
+};
+
 static bool
+hk_template_check_full_cover(
+   const struct hk_descriptor_set_layout *layout,
+   const struct vk_descriptor_update_template *template)
+{
+   if (!layout || !layout->layout_id || !template ||
+       template->type != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET)
+      return false;
+
+   if (layout->non_variable_descriptor_buffer_size == 0 ||
+       layout->has_immutable_samplers || layout->has_variable_binding ||
+       layout->has_mutable_binding || !layout->pad_holes_complete ||
+       (layout->vk.flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT))
+      return false;
+
+   const uint64_t aligned_set_size =
+      align64(layout->non_variable_descriptor_buffer_size,
+              HK_MIN_UBO_ALIGNMENT);
+   if (aligned_set_size == 0 || aligned_set_size > UINT32_MAX)
+      return false;
+   const uint32_t set_size = (uint32_t)aligned_set_size;
+
+   const uint32_t max_spans =
+      (uint32_t)layout->pad_hole_count + template->entry_count;
+   if (max_spans < template->entry_count)
+      return false;
+
+   struct hk_byte_span stack_spans[64];
+   struct hk_byte_span *spans = stack_spans;
+   if (max_spans > ARRAY_SIZE(stack_spans)) {
+      spans = malloc((size_t)max_spans * sizeof(*spans));
+      if (!spans)
+         return false;
+   }
+
+   uint32_t span_count = 0;
+   for (uint8_t h = 0; h < layout->pad_hole_count; ++h) {
+      const uint32_t hs = layout->pad_holes[h].offset;
+      const uint32_t he = hs + layout->pad_holes[h].size;
+      if (he < hs || he > set_size) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+      spans[span_count++] = (struct hk_byte_span){.start = hs, .end = he};
+   }
+
+   const uint32_t sampled_stride =
+      hk_sampled_image_descriptor_layout(layout->descriptor_generation).stride;
+
+   for (uint32_t i = 0; i < template->entry_count; ++i) {
+      const struct vk_descriptor_template_entry *entry = &template->entries[i];
+      if (entry->array_count == 0)
+         continue;
+      if (entry->binding >= layout->binding_count) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+      const struct hk_descriptor_set_binding_layout *b =
+         &layout->binding[entry->binding];
+      if (entry->type != b->type) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+      if (vk_descriptor_type_is_dynamic(entry->type))
+         continue;
+      if (b->stride == 0 ||
+          (uint64_t)entry->array_element + entry->array_count > b->array_size) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+
+      bool exact_stride = false;
+      switch (entry->type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         exact_stride = (b->stride == sampled_stride);
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         exact_stride = (b->stride <= HK_MAX_DESCRIPTOR_SIZE);
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         exact_stride = (b->stride == sizeof(struct hk_buffer_address));
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         exact_stride = (b->stride == sizeof(struct hk_storage_buffer_address));
+         break;
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         exact_stride = (b->stride == sizeof(uint64_t));
+         break;
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         exact_stride = (b->stride == 1);
+         break;
+      default:
+         exact_stride = false;
+         break;
+      }
+      if (!exact_stride) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+
+      const uint64_t s64 =
+         (uint64_t)b->offset + (uint64_t)entry->array_element * b->stride;
+      const uint64_t e64 = s64 + (uint64_t)entry->array_count * b->stride;
+      if (e64 < s64 || e64 > layout->non_variable_descriptor_buffer_size) {
+         if (spans != stack_spans)
+            free(spans);
+         return false;
+      }
+      spans[span_count++] =
+         (struct hk_byte_span){.start = (uint32_t)s64, .end = (uint32_t)e64};
+   }
+
+   for (uint32_t i = 1; i < span_count; ++i) {
+      const struct hk_byte_span key = spans[i];
+      uint32_t j = i;
+      while (j > 0 && spans[j - 1].start > key.start) {
+         spans[j] = spans[j - 1];
+         j--;
+      }
+      spans[j] = key;
+   }
+
+   uint32_t covered = 0;
+   bool full = true;
+   for (uint32_t i = 0; i < span_count; ++i) {
+      if (spans[i].start > covered) {
+         full = false;
+         break;
+      }
+      if (spans[i].end > covered)
+         covered = spans[i].end;
+   }
+
+   if (spans != stack_spans)
+      free(spans);
+   return full && covered == set_size;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateDescriptorUpdateTemplate(
+   VkDevice _device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
+{
+   VkResult result = vk_common_CreateDescriptorUpdateTemplate(
+      _device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (pCreateInfo &&
+       pCreateInfo->templateType ==
+          VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET &&
+       pCreateInfo->descriptorSetLayout != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(hk_descriptor_set_layout, layout,
+                     pCreateInfo->descriptorSetLayout);
+      VK_FROM_HANDLE(vk_descriptor_update_template, template,
+                     *pDescriptorUpdateTemplate);
+      if (hk_template_check_full_cover(layout, template))
+         template->driver_full_cover_layout_id = layout->layout_id;
+   }
+
+   return VK_SUCCESS;
+}
+
+static ALWAYS_INLINE bool
 hk_descriptor_set_write_template(
    struct hk_descriptor_set *set,
    const struct vk_descriptor_update_template *template, const void *data,
@@ -5453,20 +5791,58 @@ hk_descriptor_set_write_template(
    if (!set || !set->layout || !template || !data)
       return false;
 
+   const bool full_cover =
+      !is_push && template->driver_full_cover_layout_id != 0 &&
+      template->driver_full_cover_layout_id == set->layout->layout_id &&
+      set->mapped_ptr != NULL && set->size > 0 &&
+      set->size == align64(set->layout->non_variable_descriptor_buffer_size,
+                           HK_MIN_UBO_ALIGNMENT);
+
+   if (!is_push) {
+      const uint32_t zlen =
+         __atomic_load_n(&set->pending_zero_len, __ATOMIC_RELAXED);
+      if (unlikely(zlen != 0)) {
+         if (likely(full_cover)) {
+            assert(zlen != HK_DESC_PENDING_ZERO_IN_PROGRESS);
+            __atomic_store_n(&set->pending_zero_len, 0, __ATOMIC_RELAXED);
+            const uint32_t clamped = MIN2(zlen, set->size);
+            const uint8_t hole_count = set->layout->pad_hole_count;
+            for (uint8_t h = 0; h < hole_count; ++h) {
+               const uint32_t hoff = set->layout->pad_holes[h].offset;
+               if (hoff >= clamped)
+                  break;
+               const uint32_t hlen =
+                  MIN2(set->layout->pad_holes[h].size, clamped - hoff);
+               memset((uint8_t *)set->mapped_ptr + hoff, 0, hlen);
+            }
+         } else {
+            hk_descriptor_set_materialize_zero_exclusive(set);
+         }
+      }
+   }
+
    const bool set_is_uab = !is_push && hk_descriptor_set_is_uab(set);
    bool active_uab_samp = false, active_uab_res = false;
    bool updated = false;
    bool did_bo_write = false;
    bool has_uncleaned = false;
-   bool full_uncleaned_flush = false;
-   if (flush_batch && set->cpu_cached) {
+   bool full_uncleaned_flush = full_cover;
+   const bool track_dirty_flush =
+      !is_push && flush_batch != NULL && set->cpu_cached &&
+      set->mapped_ptr != NULL && !full_cover;
+   uint32_t dirty_min = UINT32_MAX;
+   uint32_t dirty_max = 0;
+
+   if (!is_push && flush_batch && set->cpu_cached) {
       const uint64_t uspan =
          __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
       if (uspan) {
          has_uncleaned = true;
-         full_uncleaned_flush =
-            !set->update_after_bind && set->size > 0 &&
-            uspan == hk_desc_uncleaned_pack(0, set->size);
+         if (!full_uncleaned_flush) {
+            full_uncleaned_flush =
+               !set->update_after_bind && set->size > 0 &&
+               uspan == hk_desc_uncleaned_pack(0, set->size);
+         }
       }
    }
    for (uint32_t i = 0; i < template->entry_count; i++) {
@@ -5542,6 +5918,13 @@ hk_descriptor_set_write_template(
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         if (likely(entry->array_count == 1) &&
+             likely(write_sampled_image_view_desc_single_fast(
+                set,
+                (const VkDescriptorImageInfo *)((const uint8_t *)data +
+                                                entry->offset),
+                entry->binding, entry->array_element, entry->type)))
+            break;
          write_sampled_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
@@ -5618,17 +6001,61 @@ hk_descriptor_set_write_template(
       if (did_entry) {
          if (likely(flush_count > 0)) {
             did_bo_write = true;
-            if (!full_uncleaned_flush) {
-               hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                           entry->array_element, flush_count);
+            if (track_dirty_flush && !full_uncleaned_flush) {
+               const struct hk_descriptor_set_binding_layout *fb =
+                  &set->layout->binding[entry->binding];
+               const uint32_t fstride = fb->stride;
+               if (likely(fstride > 0)) {
+                  const uint64_t off64 =
+                     (uint64_t)fb->offset +
+                     (uint64_t)entry->array_element * fstride;
+                  if (likely(off64 < set->size)) {
+                     const uint32_t off = (uint32_t)off64;
+                     const uint64_t fspan = (uint64_t)flush_count * fstride;
+                     const uint32_t end =
+                        off +
+                        (uint32_t)MIN2((uint64_t)(set->size - off), fspan);
+                     if (dirty_min == UINT32_MAX) {
+                        dirty_min = off;
+                        dirty_max = end;
+                     } else if (likely((off <= dirty_max && end >= dirty_min) ||
+                                       (off > dirty_max &&
+                                        off - dirty_max <= 128u) ||
+                                       (dirty_min > end &&
+                                        dirty_min - end <= 128u))) {
+                        dirty_min = MIN2(dirty_min, off);
+                        dirty_max = MAX2(dirty_max, end);
+                     } else {
+                        hk_desc_flush_range(
+                           flush_batch, set,
+                           (uint8_t *)set->mapped_ptr + dirty_min,
+                           dirty_max - dirty_min);
+                        dirty_min = off;
+                        dirty_max = end;
+                     }
+                  }
+               }
             }
          }
          updated = true;
       }
    }
 
-   if (did_bo_write && has_uncleaned)
-      hk_desc_flush_uncleaned_into_batch(flush_batch, set);
+   if (!is_push && did_bo_write && flush_batch && set->cpu_cached) {
+      if (full_cover) {
+         if (unlikely(has_uncleaned))
+            __atomic_store_n(&set->uncleaned_span, 0, __ATOMIC_RELAXED);
+         hk_desc_flush_range(flush_batch, set, set->mapped_ptr, set->size);
+      } else {
+         if (dirty_min < dirty_max) {
+            hk_desc_flush_range(flush_batch, set,
+                                (uint8_t *)set->mapped_ptr + dirty_min,
+                                dirty_max - dirty_min);
+         }
+         if (has_uncleaned)
+            hk_desc_flush_uncleaned_into_batch(flush_batch, set);
+      }
+   }
 
    if (active_uab_samp || active_uab_res)
       hk_uab_write_end((struct hk_device *)set->base.device, active_uab_samp,

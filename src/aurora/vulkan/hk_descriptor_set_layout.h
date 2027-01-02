@@ -48,8 +48,19 @@ struct hk_descriptor_set_binding_layout {
    struct hk_sampler **immutable_samplers;
 };
 
+#define HK_LAYOUT_MAX_PAD_HOLES 8
+
+struct hk_layout_pad_hole {
+   uint32_t offset;
+   uint32_t size;
+};
+
 struct hk_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;
+
+   /* Unique non-zero device-wide ID assigned at hk_CreateDescriptorSetLayout()
+    * (0 for deserialized compiler-only layouts). */
+   uint64_t layout_id;
 
    /* Selects both hardware descriptor size and the surrounding Honeykrisp
     * software descriptor ABI.  This is persistent pipeline-layout state, not
@@ -126,6 +137,18 @@ struct hk_descriptor_set_layout {
     * standalone deferred FLOAT_OPAQUE_BLACK samplers). Combined deferred
     * samplers are checked per-write against view->is_rgba4. */
    uint8_t immutable_border_sampler_flags;
+
+   /* Precomputed at layout creation: true if any binding uses
+    * VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT or MUTABLE_EXT. */
+   bool has_variable_binding;
+   bool has_mutable_binding;
+
+   /* Alignment padding holes between bindings and at the aligned tail of
+    * [0, align64(non_variable_descriptor_buffer_size, HK_MIN_UBO_ALIGNMENT)).
+    * pad_holes_complete is true iff every such hole fits in pad_holes[]. */
+   bool pad_holes_complete;
+   uint8_t pad_hole_count;
+   struct hk_layout_pad_hole pad_holes[HK_LAYOUT_MAX_PAD_HOLES];
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */

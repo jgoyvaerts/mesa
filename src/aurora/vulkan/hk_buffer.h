@@ -38,6 +38,11 @@ struct hk_buffer {
     * no GPU-readable buffer or image bindings at bind time. */
    bool qcopy_dst_mem_safe;
 
+   /* Cached sticky flag: true once qcopy_dst_mem->qcopy_gpu_conflict_demoted
+    * has been observed set so repeated descriptor updates avoid chasing
+    * qcopy_dst_mem. */
+   bool qcopy_gpu_bound_demoted;
+
    /* True for synthetic raw-address wrapper buffers created by
     * hk_address_range_buffer() (VK_KHR_device_address_commands). */
    bool raw_addr_wrapper;
@@ -136,7 +141,7 @@ hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
    if (!buffer || !buffer->va_bind_mem)
       return;
    struct hk_device_memory *mem = buffer->va_bind_mem;
-   if (p_atomic_read(&mem->cover_gpu_written))
+   if (likely(p_atomic_read_relaxed(&mem->cover_gpu_written)))
       return;
    if (unlikely(offset >= buffer->vk.size ||
                 offset > UINT64_MAX - buffer->va_bind_lo)) {
@@ -210,9 +215,16 @@ hk_buffer_note_qcopy_gpu_bound(struct hk_device *dev,
                                const struct hk_buffer *buf)
 {
    if (unlikely(buf && buf->qcopy_dst_mem &&
-                !p_atomic_read_relaxed(
-                   &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted)))
-      hk_device_memory_note_qcopy_gpu_bound(dev, buf->qcopy_dst_mem);
+                !__atomic_load_n(&buf->qcopy_gpu_bound_demoted,
+                                 __ATOMIC_RELAXED))) {
+      if (!p_atomic_read_relaxed(
+             &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted))
+         hk_device_memory_note_qcopy_gpu_bound(dev, buf->qcopy_dst_mem);
+      if (p_atomic_read_relaxed(
+             &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted))
+         __atomic_store_n(&((struct hk_buffer *)buf)->qcopy_gpu_bound_demoted,
+                          true, __ATOMIC_RELAXED);
+   }
 }
 
 static inline bool
