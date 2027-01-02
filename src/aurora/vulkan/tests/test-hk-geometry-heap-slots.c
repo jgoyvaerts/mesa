@@ -39,16 +39,26 @@
 struct fake_heap_bo {
    struct agx_bo bo;
    struct agx_va va;
-   _Alignas(16) uint8_t map_storage[512];
+   _Alignas(HK_HEAP_DESC_STRIDE_B) uint8_t map_storage[2048];
 };
 
-static struct fake_heap_bo fake_bos[128];
+static struct fake_heap_bo fake_bos[256];
 static uint32_t fake_bo_next;
 static uint32_t fake_bo_create_calls;
 static uint32_t fake_bo_unref_calls;
 static int fail_create_on_call; /* 1-based call index to fail, or -1 for all */
 static bool fake_bo_oversize;   /* BOs twice the request, as the BO cache may */
 static int64_t now_ns;
+
+struct fake_syncobj_state {
+   uint32_t handle;
+   uint64_t completed;
+   int err;
+};
+
+static struct fake_syncobj_state fake_syncobjs[32];
+static unsigned fake_syncobj_count;
+static uint32_t fake_syncobj_query_calls;
 
 struct flush_rec {
    const void *start;
@@ -72,6 +82,49 @@ VkResult __wrap__vk_device_set_lost(struct vk_device *device, const char *file,
                                     int line, const char *msg, ...);
 int64_t __wrap_os_time_get_nano(void);
 void __wrap_util_flush_inval_range(void *start, size_t size);
+int __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                           uint32_t handle_count);
+
+int
+__wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                       uint32_t handle_count)
+{
+   (void)fd;
+   p_atomic_inc(&fake_syncobj_query_calls);
+   for (uint32_t i = 0; i < handle_count; ++i) {
+      bool found = false;
+      for (unsigned j = 0; j < fake_syncobj_count; ++j) {
+         if (fake_syncobjs[j].handle == handles[i]) {
+            if (fake_syncobjs[j].err)
+               return fake_syncobjs[j].err;
+            points[i] = fake_syncobjs[j].completed;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         return -1;
+   }
+   return 0;
+}
+
+static void
+fake_syncobj_set(uint32_t handle, uint64_t completed, int err)
+{
+   for (unsigned i = 0; i < fake_syncobj_count; ++i) {
+      if (fake_syncobjs[i].handle == handle) {
+         fake_syncobjs[i].completed = completed;
+         fake_syncobjs[i].err = err;
+         return;
+      }
+   }
+   CHECK(fake_syncobj_count < ARRAY_SIZE(fake_syncobjs));
+   fake_syncobjs[fake_syncobj_count++] = (struct fake_syncobj_state){
+      .handle = handle,
+      .completed = completed,
+      .err = err,
+   };
+}
 
 void
 __wrap_util_flush_inval_range(void *start, size_t size)
@@ -198,6 +251,9 @@ reset_fake_bos(void)
    fake_bo_unref_calls = 0;
    fail_create_on_call = 0;
    now_ns = ONE_SECOND_NS;
+   fake_syncobj_count = 0;
+   fake_syncobj_query_calls = 0;
+   memset(fake_syncobjs, 0, sizeof(fake_syncobjs));
 }
 
 int64_t
@@ -206,16 +262,25 @@ __wrap_os_time_get_nano(void)
    return now_ns;
 }
 
+#define TEST_RODATA_HEAP_BYTES                                                 \
+   (HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B + HK_HEAP_SLOTS * sizeof(uint32_t))
+
 struct test_fixture {
    struct hk_instance instance;
    struct hk_physical_device pdev;
    struct hk_device dev;
    struct hk_cmd_pool pool;
    struct agx_bo rodata_heap_bo;
-   struct poly_heap rodata_map[HK_HEAP_SLOTS];
+   _Alignas(HK_HEAP_DESC_STRIDE_B) uint8_t rodata_map[TEST_RODATA_HEAP_BYTES];
    struct hk_queue queues[24];
    unsigned queue_count;
 };
+
+static struct poly_heap *
+fixture_heap_desc(struct test_fixture *f, uint8_t slot)
+{
+   return (struct poly_heap *)(f->rodata_map + hk_heap_desc_offset(slot));
+}
 
 static VkResult
 dummy_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
@@ -253,15 +318,23 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool single_queue_reuse
    f->dev.vk.physical = &f->pdev.vk;
    f->dev.vk.alloc = *vk_default_allocator();
    f->dev.dev.chip = chip;
+   f->dev.dev.fd = -1;
    f->dev.dev.params.features = IQ;
    list_inithead(&f->dev.vk.queues);
    simple_mtx_init(&f->dev.heap_lock, mtx_plain);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      simple_mtx_init(&f->dev.heap_slot_users[s].lock, mtx_plain);
 
    f->rodata_heap_bo.dev = &f->dev.dev;
    f->rodata_heap_bo.flags = AGX_BO_HOST_PTR | AGX_BO_WRITEBACK;
    f->rodata_heap_bo.size = sizeof(f->rodata_map);
    f->rodata_heap_bo._map = f->rodata_map;
    f->dev.rodata.heap_bo = &f->rodata_heap_bo;
+   f->dev.rodata.heap = UINT64_C(0x10000000);
+   f->dev.rodata.heap_overflow_addr =
+      f->dev.rodata.heap + HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B;
+   f->dev.rodata.heap_overflow =
+      (uint32_t *)(f->rodata_map + HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B);
    f->dev.heap_slot_reuse_enabled = single_queue_reuse;
 
    f->pool.vk.base.device = &f->dev.vk;
@@ -282,6 +355,8 @@ fixture_add_queue(struct test_fixture *f, uint32_t family, uint32_t index,
       .queueCount = index + 1,
    };
    CHECK(vk_queue_init(&q->vk, &f->dev.vk, &info, index) == VK_SUCCESS);
+   q->drm.id = UINT32_MAX;
+   q->drm.syncobj = 100u + f->queue_count;
    q->drm.virt_ring_idx = ring;
    q->vk.driver_submit = dummy_submit;
    hk_queue_share(&f->dev, q);
@@ -302,7 +377,10 @@ static void
 fixture_fini(struct test_fixture *f)
 {
    fixture_clear_queues(f);
+   hk_device_finish_geometry_heaps(&f->dev);
    simple_mtx_destroy(&f->dev.heap_lock);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
+      simple_mtx_destroy(&f->dev.heap_slot_users[s].lock);
 }
 
 static void
@@ -430,8 +508,8 @@ test_sequential_reuse(void)
    CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
    CHECK(fake_bo_create_calls == 1);
    CHECK(f.dev.heap_slots[0] != NULL);
-   CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
-   CHECK(f.rodata_map[0].size == HK_GEOMETRY_HEAP_SIZE_B);
+   CHECK(fixture_heap_desc(&f, 0)->base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->size == HK_GEOMETRY_HEAP_SIZE_B);
 
    struct hk_cmd_buffer *cmd = cmd_alloc(&f);
 
@@ -474,8 +552,8 @@ test_concurrent_live_and_release(void)
       CHECK(cbs[i].heap_slot == i);
       CHECK(cbs[i].heap_leased == BITFIELD_BIT(i));
       CHECK(f.dev.heap_leases[i] == 1);
-      CHECK(f.rodata_map[i].base == f.dev.heap_slots[i]->va->addr);
-      CHECK(f.rodata_map[i].size == HK_GEOMETRY_HEAP_SIZE_B);
+      CHECK(fixture_heap_desc(&f, i)->base == f.dev.heap_slots[i]->va->addr);
+      CHECK(fixture_heap_desc(&f, i)->size == HK_GEOMETRY_HEAP_SIZE_B);
    }
    CHECK(fake_bo_create_calls == HK_HEAP_SLOTS);
 
@@ -533,11 +611,14 @@ test_saturated_counterexample(unsigned reset_idx, bool multi_queue)
 
    CHECK(a->heap_slot != b->heap_slot);
    if (multi_queue) {
-      /* Exact original round-robin behavior preserved on multi-queue devices. */
+      /* Exact original round-robin slot selection is preserved on multi-queue
+       * devices while command-buffer leases are tracked for safe resizing. */
       CHECK(a->heap_slot == 0);
       CHECK(b->heap_slot == 1);
-      CHECK(a->heap_leased == 0 && b->heap_leased == 0);
-      check_no_leases(&f.dev);
+      CHECK(a->heap_leased == BITFIELD_BIT(0));
+      CHECK(b->heap_leased == BITFIELD_BIT(1));
+      CHECK(f.dev.heap_leases[0] == (reset_idx == 0 ? 1u : 2u));
+      CHECK(f.dev.heap_leases[1] == (reset_idx == 1 ? 1u : 2u));
    } else {
       CHECK(a->heap_slot == reset_idx);
       CHECK(b->heap_slot == (reset_idx + 1) % HK_HEAP_SLOTS);
@@ -624,8 +705,8 @@ test_idle_trim(enum test_trim_loss_mode mode)
       CHECK(hk_cmd_ensure_geometry_heap(a) && a->heap_slot == 0);
       CHECK(hk_cmd_ensure_geometry_heap(b) && b->heap_slot == 1);
       CHECK(f.dev.heap_slots[1] != slot1);
-      CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
-      CHECK(f.rodata_map[1].size == HK_GEOMETRY_HEAP_SIZE_B);
+      CHECK(fixture_heap_desc(&f, 1)->base == f.dev.heap_slots[1]->va->addr);
+      CHECK(fixture_heap_desc(&f, 1)->size == HK_GEOMETRY_HEAP_SIZE_B);
       cmd_reset(a);
       cmd_reset(b);
    }
@@ -947,17 +1028,37 @@ stress_worker(void *ptr)
    struct hk_cmd_buffer *cbs = cmd_alloc_array(f, cb_count);
 
    for (unsigned iter = 0; iter < 500; ++iter) {
+      struct agx_bo *held_bo[4] = {0};
+      uint32_t held_size[4] = {0};
       for (unsigned i = 0; i < cb_count; ++i) {
          CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
-         CHECK(cbs[i].heap_slot < HK_HEAP_SLOTS);
+         const uint8_t s = cbs[i].heap_slot;
+         CHECK(s < HK_HEAP_SLOTS);
+         held_bo[i] = __atomic_load_n(&f->dev.heap_slots[s], __ATOMIC_ACQUIRE);
+         held_size[i] = f->dev.heap_slot_bytes[s];
+         CHECK(held_bo[i] != NULL);
+         CHECK(fixture_heap_desc(f, s)->base == held_bo[i]->va->addr);
+         CHECK(fixture_heap_desc(f, s)->size == held_size[i]);
          if ((iter + i) % 3 == 0) {
             cmd_end_pass(&cbs[i]);
             CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
             CHECK(cbs[i].heap_slot < HK_HEAP_SLOTS);
          }
       }
-      for (unsigned i = 0; i < cb_count; ++i)
+      /* Verify the last leased slot of each CB stayed immutable while held. */
+      for (unsigned i = 0; i < cb_count; ++i) {
+         const uint8_t s = cbs[i].heap_slot;
+         struct agx_bo *bo =
+            __atomic_load_n(&f->dev.heap_slots[s], __ATOMIC_ACQUIRE);
+         CHECK(bo != NULL);
+         CHECK(fixture_heap_desc(f, s)->base == bo->va->addr);
+         CHECK(fixture_heap_desc(f, s)->size == f->dev.heap_slot_bytes[s]);
+         if ((iter + i) % 3 != 0) {
+            CHECK(bo == held_bo[i]);
+            CHECK(f->dev.heap_slot_bytes[s] == held_size[i]);
+         }
          cmd_reset(&cbs[i]);
+      }
    }
    free(cbs);
    return NULL;
@@ -966,21 +1067,42 @@ stress_worker(void *ptr)
 static void
 test_multithreaded_stress(void)
 {
-   static struct test_fixture f;
-   fixture_init(&f, AGX_CHIP_G17P, true);
-   CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      static struct test_fixture f;
+      uint32_t status[HK_HEAP_SLOTS] = {0};
+      fixture_init(&f, AGX_CHIP_G17P, mode == 0);
+      f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+      f.dev.heap_slot_max_B = 512 * (UINT64_C(1) << 20);
+      f.dev.rodata.heap_overflow = status;
 
-   pthread_t threads[4];
-   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
-      CHECK(pthread_create(&threads[t], NULL, stress_worker, &f) == 0);
-   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
-      CHECK(pthread_join(threads[t], NULL) == 0);
+      /* Pre-allocate all slots at 128 MiB, then grow target size to 256 MiB
+       * so concurrent workers race on resizing idle slots while other threads
+       * hold leases on active slots. */
+      struct hk_cmd_buffer *seed = cmd_alloc_array(&f, HK_HEAP_SLOTS);
+      for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
+         CHECK(hk_cmd_ensure_geometry_heap(&seed[i]));
+      for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i)
+         cmd_reset(&seed[i]);
+      free(seed);
+      check_no_leases(&f.dev);
 
-   /* 4 threads x 4 live CBs = 16 > HK_HEAP_SLOTS exercises saturation under
-    * concurrency; after all threads reset, every refcount must return to 0. */
-   CHECK(fake_bo_create_calls <= HK_HEAP_SLOTS);
-   check_no_leases(&f.dev);
-   fixture_fini(&f);
+      status[0] = 128;
+      messages = 0;
+      hk_device_grow_geometry_heap(&f.dev);
+      CHECK(f.dev.heap_slot_size_B == 256 * (UINT64_C(1) << 20));
+      messages = 0;
+
+      pthread_t threads[4];
+      for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
+         CHECK(pthread_create(&threads[t], NULL, stress_worker, &f) == 0);
+      for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
+         CHECK(pthread_join(threads[t], NULL) == 0);
+
+      /* 4 threads x 4 live CBs = 16 > HK_HEAP_SLOTS exercises saturation under
+       * concurrency; after all threads reset, every refcount must return to 0. */
+      check_no_leases(&f.dev);
+      fixture_fini(&f);
+   }
 }
 
 #define MIB (UINT64_C(1) << 20)
@@ -1010,7 +1132,7 @@ test_overflow_grows_slots(void)
    struct hk_cmd_buffer *d = &cbs[3];
    struct hk_cmd_buffer *e = &cbs[4];
    CHECK(hk_cmd_ensure_geometry_heap(a));
-   CHECK(a->heap_slot == 0 && f.rodata_map[0].size == 128 * MIB);
+   CHECK(a->heap_slot == 0 && fixture_heap_desc(&f, 0)->size == 128 * MIB);
 
    /* A's 128 MiB slot overflowed: the slots grow. */
    status[0] = 128;
@@ -1022,10 +1144,10 @@ test_overflow_grows_slots(void)
    /* A still holds slot 0 at its old size; B gets a new 256 MiB slot. */
    CHECK(hk_cmd_ensure_geometry_heap(b));
    CHECK(b->heap_slot == 1);
-   CHECK(f.rodata_map[0].size == 128 * MIB);
-   CHECK(f.rodata_map[1].size == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 0)->size == 128 * MIB);
+   CHECK(fixture_heap_desc(&f, 1)->size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[1] == 256 * MIB);
-   CHECK(f.rodata_map[1].base == f.dev.heap_slots[1]->va->addr);
+   CHECK(fixture_heap_desc(&f, 1)->base == f.dev.heap_slots[1]->va->addr);
 
    /* A is submitted again and again without re-recording. */
    for (unsigned i = 0; i < 3; ++i) {
@@ -1044,16 +1166,25 @@ test_overflow_grows_slots(void)
    }
    CHECK(one_message("too large a copy"));
 
-   /* Once A is reset, slot 0 is idle and is replaced when next leased. */
+   /* Once A is reset, slot 0 is idle and is replaced when next leased. The
+    * old BO stays alive on heap_retired_bos across resize (never unreferenced
+    * synchronously) and is reaped on the next safe reap opportunity. */
+   struct agx_bo *old_slot0 = f.dev.heap_slots[0];
    const uint32_t unrefs = fake_bo_unref_calls;
    cmd_reset(a);
    CHECK(hk_cmd_ensure_geometry_heap(c));
    CHECK(c->heap_slot == 0);
-   CHECK(f.rodata_map[0].size == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 0)->size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
    CHECK(f.dev.heap_slots[0]->size == 256 * MIB);
-   CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fake_bo_unref_calls == unrefs);
+   CHECK(p_atomic_read(&old_slot0->refcnt) == 1);
+   CHECK(f.dev.heap_retired_bos != NULL);
+   hk_device_reap_retired_heap_bos(&f.dev);
    CHECK(fake_bo_unref_calls == unrefs + 1);
+   CHECK(p_atomic_read(&old_slot0->refcnt) == 0);
+   CHECK(f.dev.heap_retired_bos == NULL);
 
    /* A late report about the replaced 128 MiB BO: cleared. */
    status[0] = 128;
@@ -1090,9 +1221,9 @@ test_overflow_grows_slots(void)
    CHECK(hk_cmd_ensure_geometry_heap(e));
    CHECK(e->heap_slot == 0);
    CHECK(f.dev.heap_slots[0] != NULL);
-   CHECK(f.rodata_map[0].size == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 0)->size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
-   CHECK(f.rodata_map[0].base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->base == f.dev.heap_slots[0]->va->addr);
    cmd_reset(e);
    fail_create_on_call = 0;
    check_no_leases(&f.dev);
@@ -1115,7 +1246,7 @@ test_overflow_grows_slots(void)
    CHECK(f.dev.heap_slot_size_B == 256 * MIB);
    cmd_reset(a);
    CHECK(hk_cmd_ensure_geometry_heap(a));
-   CHECK(a->heap_slot == 0 && f.rodata_map[0].size == 256 * MIB);
+   CHECK(a->heap_slot == 0 && fixture_heap_desc(&f, 0)->size == 256 * MIB);
    CHECK(f.dev.heap_slot_bytes[0] == 256 * MIB);
    cmd_reset(a);
    free(cbs);
@@ -1154,9 +1285,10 @@ test_overflow_grows_slots(void)
    fixture_fini(&f);
 
    /* Round-robin ring (several backing graphics queues): grows up to
-    * heap_slot_max_B while unallocated slots remain, allocates fresh slots at
-    * the grown size, prefers unallocated or largest slots (never regressing to
-    * an undersized slot), and caps once all slots are allocated. */
+    * heap_slot_max_B even after all HK_HEAP_SLOTS slots have been allocated,
+    * keeps leased (in-flight) slots intact, resizes idle GPU-complete slots in
+    * place when next chosen with deferred BO retirement, and caps honestly at
+    * heap_slot_max_B. */
    fixture_init(&f, AGX_CHIP_G17P, false);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 1024 * MIB;
@@ -1179,8 +1311,7 @@ test_overflow_grows_slots(void)
    }
    CHECK(f.dev.heap_slots[HK_HEAP_SLOTS - 1] == NULL);
 
-   /* Overflow on 256 MiB slot 1 while slot 7 is still unallocated grows to
-    * 512 MiB. */
+   /* Overflow on 256 MiB slot 1 grows to 512 MiB. */
    status[1] = 256;
    hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[1] == 0);
@@ -1205,79 +1336,193 @@ test_overflow_grows_slots(void)
    CHECK(mq[HK_HEAP_SLOTS + 1].heap_slot == HK_HEAP_SLOTS - 1 &&
          f.dev.heap_slot_bytes[HK_HEAP_SLOTS - 1] == 512 * MIB);
 
-   /* Repeated overflow on old 128 MiB slot 0 logs stale once, no extra grow. */
+   /* Repeated overflow on still-leased 128 MiB slot 0 logs stale once. */
    status[0] = 128;
    hk_device_grow_geometry_heap(&f.dev);
    CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[0] == 0);
    CHECK(one_message("until it is recorded again"));
 
-   /* All 8 slots are now allocated (0=128, 1..6=256, 7=512). Even though
-    * heap_slot_max_B is 1024 MiB, further overflow on 512 MiB slot 7 caps at
-    * 512 MiB, logs dropped honestly once, and does not mislabel later 512 MiB
-    * overflows as stale. */
+   /* All 8 slots are allocated (0=128, 1..6=256, 7=512). Overflow on 512 MiB
+    * slot 7 still grows heap_slot_size_B to 1024 MiB (heap_slot_max_B). */
    status[HK_HEAP_SLOTS - 1] = 512;
    hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == 512 * MIB &&
+   CHECK(f.dev.heap_slot_size_B == 1024 * MIB &&
          status[HK_HEAP_SLOTS - 1] == 0);
+   CHECK(one_message("get 1024 MiB"));
+
+   /* Once an undersized slot becomes idle, the next CB resizes it to 1024 MiB
+    * and retires its old BO lazily; overflowing at 1024 MiB then logs dropped
+    * once. */
+   cmd_reset(&mq[0]);
+   CHECK(f.dev.heap_leases[0] == 0);
+   const uint32_t mq_unrefs = fake_bo_unref_calls;
+   struct agx_bo *mq_old0 = f.dev.heap_slots[0];
+   CHECK(hk_cmd_ensure_geometry_heap(&mq[HK_HEAP_SLOTS + 2]));
+   CHECK(mq[HK_HEAP_SLOTS + 2].heap_slot == 0 &&
+         f.dev.heap_slot_bytes[0] == 1024 * MIB &&
+         fixture_heap_desc(&f, 0)->size == 1024 * MIB &&
+         fixture_heap_desc(&f, 0)->base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fake_bo_unref_calls == mq_unrefs);
+   CHECK(p_atomic_read(&mq_old0->refcnt) == 1);
+
+   status[0] = 1024;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 1024 * MIB && status[0] == 0);
    CHECK(one_message("the largest on this device"));
-   status[HK_HEAP_SLOTS - 1] = 512;
+   CHECK(fake_bo_unref_calls == mq_unrefs + 1);
+   CHECK(p_atomic_read(&mq_old0->refcnt) == 0);
+   status[0] = 1024;
    hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == 512 * MIB &&
-         status[HK_HEAP_SLOTS - 1] == 0);
+   CHECK(f.dev.heap_slot_size_B == 1024 * MIB && status[0] == 0);
    CHECK(messages == 0);
 
+   for (unsigned i = 0; i < HK_HEAP_SLOTS + 4; ++i)
+      cmd_reset(&mq[i]);
+   check_no_leases(&f.dev);
    free(mq);
    fixture_fini(&f);
 
-   /* Multi-queue with all 8 slots already allocated below heap_slot_max_B:
-    * growth caps at heap_slot_size_B instead of claiming further growth, and
-    * fallback selection when no slot reaches heap_slot_size_B picks the largest
-    * allocated slot round-robin from start rather than regressing to slot 0. */
+   /* Multi-queue with all 8 slots initially allocated at 128 MiB (the Metro
+    * Exodus EE failure mode): overflowing after all slots are allocated must
+    * grow past 128 MiB up to heap_slot_max_B without clobbering any in-flight
+    * leased slot's BO or rodata.heap_bo descriptor. */
    fixture_init(&f, AGX_CHIP_G17P, false);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
-   f.dev.heap_slot_max_B = 512 * MIB;
+   f.dev.heap_slot_max_B = 2048 * MIB;
    f.dev.rodata.heap_overflow = status;
-   struct hk_cmd_buffer *mq_full = cmd_alloc_array(&f, HK_HEAP_SLOTS + 4);
-   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[0]));
-   CHECK(mq_full[0].heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
+   struct hk_cmd_buffer *mq_full = cmd_alloc_array(&f, HK_HEAP_SLOTS + 6);
+   struct agx_bo *orig_bos[HK_HEAP_SLOTS];
+   for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&mq_full[i]));
+      CHECK(mq_full[i].heap_slot == i && f.dev.heap_slot_bytes[i] == 128 * MIB);
+      CHECK(f.dev.heap_leases[i] == 1);
+      orig_bos[i] = f.dev.heap_slots[i];
+      CHECK(fixture_heap_desc(&f, i)->base == orig_bos[i]->va->addr);
+      CHECK(fixture_heap_desc(&f, i)->size == 128 * MIB);
+   }
 
-   status[0] = 128;
+   /* All 8 slots allocated at 128 MiB: overflow grows to 256 MiB. */
+   status[3] = 128;
    messages = 0;
    hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[0] == 0);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[3] == 0);
    CHECK(one_message("get 256 MiB"));
 
-   for (unsigned i = 1; i < HK_HEAP_SLOTS; ++i) {
-      CHECK(hk_cmd_ensure_geometry_heap(&mq_full[i]));
-      CHECK(mq_full[i].heap_slot == i && f.dev.heap_slot_bytes[i] == 256 * MIB);
+   /* While all 8 slots remain leased (in flight), recording another CB must
+    * not resize or unref any slot or touch any rodata.heap_bo entry. */
+   const uint32_t unrefs_before = fake_bo_unref_calls;
+   struct hk_cmd_buffer *extra0 = &mq_full[HK_HEAP_SLOTS];
+   CHECK(hk_cmd_ensure_geometry_heap(extra0));
+   CHECK(extra0->heap_slot == 0 && f.dev.heap_leases[0] == 2);
+   CHECK(fake_bo_unref_calls == unrefs_before);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      CHECK(f.dev.heap_slots[s] == orig_bos[s]);
+      CHECK(f.dev.heap_slot_bytes[s] == 128 * MIB);
+      CHECK(fixture_heap_desc(&f, s)->base == orig_bos[s]->va->addr);
+      CHECK(fixture_heap_desc(&f, s)->size == 128 * MIB);
    }
-   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS]));
-   CHECK(mq_full[HK_HEAP_SLOTS].heap_slot == 1 &&
-         f.dev.heap_slot_bytes[1] == 256 * MIB);
 
-   /* All 8 slots allocated (slot 0 = 128 MiB, slots 1..7 = 256 MiB): overflow
-    * on a 256 MiB slot must cap at 256 MiB and log dropped, not grow to 512. */
-   status[1] = 256;
-   hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[1] == 0);
-   CHECK(one_message("the largest on this device"));
+   /* Resetting mq_full[0] while extra0 still holds slot 0 keeps slot 0 leased
+    * (refcount 2 -> 1), so slot 0 still cannot be resized. */
+   cmd_reset(&mq_full[0]);
+   CHECK(f.dev.heap_leases[0] == 1);
+   f.dev.heap_next_slot = 0;
+   struct hk_cmd_buffer *extra1 = &mq_full[HK_HEAP_SLOTS + 1];
+   CHECK(hk_cmd_ensure_geometry_heap(extra1));
+   CHECK(extra1->heap_slot == 0 && f.dev.heap_leases[0] == 2);
+   CHECK(f.dev.heap_slots[0] == orig_bos[0]);
+   CHECK(fixture_heap_desc(&f, 0)->base == orig_bos[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->size == 128 * MIB);
+   CHECK(fake_bo_unref_calls == unrefs_before);
+
+   /* Resetting mq_full[2] drops slot 2's lease count to 0 while slots 0, 1,
+    * 3..7 stay leased. The next CB skips leased slots and resizes idle slot 2
+    * to 256 MiB without disturbing any other slot or synchronously unmapping
+    * orig_bos[2]. */
+   cmd_reset(&mq_full[2]);
+   CHECK(f.dev.heap_leases[2] == 0);
+   struct hk_cmd_buffer *grown0 = &mq_full[HK_HEAP_SLOTS + 2];
+   CHECK(hk_cmd_ensure_geometry_heap(grown0));
+   CHECK(grown0->heap_slot == 2);
+   CHECK(f.dev.heap_leases[2] == 1);
+   CHECK(f.dev.heap_slots[2] != orig_bos[2]);
+   CHECK(f.dev.heap_slot_bytes[2] == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 2)->base == f.dev.heap_slots[2]->va->addr);
+   CHECK(fixture_heap_desc(&f, 2)->size == 256 * MIB);
+   CHECK(fake_bo_unref_calls == unrefs_before);
+   CHECK(p_atomic_read(&orig_bos[2]->refcnt) == 1);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      if (s == 2)
+         continue;
+      CHECK(f.dev.heap_slots[s] == orig_bos[s]);
+      CHECK(f.dev.heap_slot_bytes[s] == 128 * MIB);
+      CHECK(fixture_heap_desc(&f, s)->base == orig_bos[s]->va->addr);
+      CHECK(fixture_heap_desc(&f, s)->size == 128 * MIB);
+   }
+
+   /* Subsequent CB prefers the already-resized 256 MiB slot 2 over leased
+    * 128 MiB slots. */
+   struct hk_cmd_buffer *grown1 = &mq_full[HK_HEAP_SLOTS + 3];
+   CHECK(hk_cmd_ensure_geometry_heap(grown1));
+   CHECK(grown1->heap_slot == 2 && f.dev.heap_leases[2] == 2);
+
+   /* OOM while attempting to resize an idle 128 MiB slot keeps its old BO and
+    * descriptor intact and falls back to the already-grown 256 MiB slot 2. */
+   cmd_reset(&mq_full[1]);
+   CHECK(f.dev.heap_leases[1] == 0);
+   f.dev.heap_next_slot = 1;
+   fail_create_on_call = -1;
+   struct hk_cmd_buffer *oom_cb = &mq_full[HK_HEAP_SLOTS + 4];
+   CHECK(hk_cmd_ensure_geometry_heap(oom_cb));
+   CHECK(oom_cb->heap_slot == 2 && f.dev.heap_slot_bytes[2] == 256 * MIB);
+   CHECK(f.dev.heap_slots[1] == orig_bos[1]);
+   CHECK(f.dev.heap_slot_bytes[1] == 128 * MIB);
+   CHECK(fixture_heap_desc(&f, 1)->base == orig_bos[1]->va->addr);
+   CHECK(fixture_heap_desc(&f, 1)->size == 128 * MIB);
+   fail_create_on_call = 0;
+
+   /* On a lost device / VM error, idle undersized slot 1 must not be resized or
+    * unreferenced; selection prefers already-grown 256 MiB slot 2 instead. */
+   int32_t vm_err = 1;
+   f.dev.vm_status_mirror.word = &vm_err;
+   f.dev.heap_next_slot = 1;
+   const uint32_t unrefs_lost = fake_bo_unref_calls;
+   struct hk_cmd_buffer *lost_cb = &mq_full[HK_HEAP_SLOTS + 5];
+   CHECK(hk_cmd_ensure_geometry_heap(lost_cb));
+   CHECK(lost_cb->heap_slot == 2 && f.dev.heap_slot_bytes[2] == 256 * MIB);
+   CHECK(f.dev.heap_slots[1] == orig_bos[1] &&
+         f.dev.heap_slot_bytes[1] == 128 * MIB &&
+         fake_bo_unref_calls == unrefs_lost);
+   f.dev.vm_status_mirror.word = NULL;
+
+   /* Continue growing 256 -> 512 -> 1024 -> 2048 MiB on multi-queue, resizing
+    * idle slot 1 directly to 2048 MiB, then cap honestly at 2048 MiB. */
    status[2] = 256;
    hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[2] == 0);
-   CHECK(messages == 0);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB && one_message("get 512 MiB"));
+   status[2] = 512;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 1024 * MIB && one_message("get 1024 MiB"));
+   status[2] = 1024;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 2048 * MIB && one_message("get 2048 MiB"));
 
-   /* Even if heap_slot_size_B exceeds every allocated slot, round-robin
-    * fallback from start == 0 picks the largest allocated slots (1, 2, ...)
-    * instead of falling back to undersized 128 MiB slot 0. */
-   f.dev.heap_slot_size_B = 512 * MIB;
-   f.dev.heap_next_slot = 0;
-   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS + 1]));
-   CHECK(mq_full[HK_HEAP_SLOTS + 1].heap_slot == 1 &&
-         f.dev.heap_slot_bytes[1] == 256 * MIB);
-   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS + 2]));
-   CHECK(mq_full[HK_HEAP_SLOTS + 2].heap_slot == 2 &&
-         f.dev.heap_slot_bytes[2] == 256 * MIB);
+   f.dev.heap_next_slot = 1;
+   cmd_reset(lost_cb);
+   CHECK(hk_cmd_ensure_geometry_heap(lost_cb));
+   CHECK(lost_cb->heap_slot == 1 &&
+         f.dev.heap_slot_bytes[1] == 2048 * MIB &&
+         fixture_heap_desc(&f, 1)->size == 2048 * MIB &&
+         fixture_heap_desc(&f, 1)->base == f.dev.heap_slots[1]->va->addr);
 
+   status[1] = 2048;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 2048 * MIB && status[1] == 0);
+   CHECK(one_message("the largest on this device"));
+
+   for (unsigned i = 0; i < HK_HEAP_SLOTS + 6; ++i)
+      cmd_reset(&mq_full[i]);
+   check_no_leases(&f.dev);
    free(mq_full);
    fixture_fini(&f);
 
@@ -1362,19 +1607,19 @@ test_heap_rodata_writeback(void)
       CHECK((f.dev.rodata.heap_bo->flags & AGX_BO_WRITEBACK) != 0);
       CHECK(f.dev.rodata.heap == f.dev.rodata.heap_bo->va->addr);
       CHECK(f.dev.rodata.heap_overflow_addr ==
-            f.dev.rodata.heap + HK_HEAP_SLOTS * sizeof(struct poly_heap));
+            f.dev.rodata.heap + HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B);
       CHECK(f.dev.rodata.heap_overflow != NULL);
       const size_t heap_total_B =
-         HK_HEAP_SLOTS * (sizeof(struct poly_heap) + sizeof(uint32_t));
+         HK_HEAP_SLOTS * (HK_HEAP_DESC_STRIDE_B + sizeof(uint32_t));
       CHECK(p_atomic_read(&flush_rec_count) == 1);
       CHECK(flushed_exact(agx_bo_map(f.dev.rodata.heap_bo), heap_total_B));
 
-      /* Lazy slot initialization must also dc civac the updated poly_heap. */
+      /* Lazy slot initialization must dc civac only that slot's 128B slice. */
       reset_flush_recs();
       CHECK(hk_device_ensure_geometry_heap(&f.dev) == VK_SUCCESS);
       CHECK(p_atomic_read(&flush_rec_count) == 1);
       CHECK(flushed_exact(agx_bo_map(f.dev.rodata.heap_bo),
-                          sizeof(struct poly_heap)));
+                          HK_HEAP_DESC_STRIDE_B));
       agx_bo_unreference(&f.dev.dev, f.dev.heap_slots[0]);
       f.dev.heap_slots[0] = NULL;
 
@@ -1418,7 +1663,7 @@ run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
    f.pdev.vk.properties.maxComputeWorkGroupInvocations = 1024;
    f.dev.rodata.heap = UINT64_C(0x10000000);
    f.dev.rodata.heap_overflow_addr =
-      f.dev.rodata.heap + HK_HEAP_SLOTS * sizeof(struct poly_heap);
+      f.dev.rodata.heap + HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B;
    list_inithead(&f.pool.free_cs);
 
    struct agx_bo prog_bo = {0};
@@ -1571,6 +1816,334 @@ test_m5_heap_reset_recording_path(void)
    run_m5_heap_reset_recording_case(M5_HEAP_RESET_JOIN_POSTGFX_CMD);
 }
 
+/* Verify 128-byte descriptor stride isolation in dev->rodata.heap_bo:
+ * - Each slot s sits at dev->rodata.heap + s * 128, and heap_overflow[] starts
+ *   at HK_HEAP_SLOTS * 128.
+ * - hk_queue_reset_heap() maps every slot's strided VA back to its own
+ *   heap_overflow[s] word.
+ * - Initializing or resizing slot 1 flushes ONLY [128, 256) and never touches
+ *   sentinel data in neighbor slots 0 and 2 or in heap_overflow[]. */
+static void
+test_heap_desc_stride_isolation(void)
+{
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512 * MIB;
+   list_inithead(&f.pool.free_cs);
+
+   CHECK(HK_HEAP_DESC_STRIDE_B == 128u);
+   CHECK(f.dev.rodata.heap_overflow_addr ==
+         f.dev.rodata.heap + HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      CHECK(hk_heap_desc_offset(s) == s * HK_HEAP_DESC_STRIDE_B);
+      CHECK(hk_heap_desc_addr(&f.dev, s) ==
+            f.dev.rodata.heap + (uint64_t)s * HK_HEAP_DESC_STRIDE_B);
+   }
+
+   /* Verify hk_queue_reset_heap() encodes the exact offset to heap_overflow[s]
+    * for every slot 0..HK_HEAP_SLOTS-1. */
+   static uint8_t stride_streams_buf[HK_HEAP_SLOTS * HK_M5_CDM_ROOT_SIZE * 2];
+   memset(stride_streams_buf, 0, sizeof(stride_streams_buf));
+   struct hk_cmd_buffer *rcmd = cmd_alloc(&f);
+   list_inithead(&rcmd->control_streams);
+   rcmd->large_bos = UTIL_DYNARRAY_INIT;
+   rcmd->uploader.streams.map = stride_streams_buf;
+   rcmd->uploader.streams.capacity = sizeof(stride_streams_buf);
+   rcmd->uploader.streams.base = UINT64_C(0x20000000);
+   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s) {
+      rcmd->current_cs.post_gfx = NULL;
+      rcmd->sync.pass_heap_slot = s + 1;
+      const uint64_t desc_va = hk_heap_desc_addr(&f.dev, s);
+      hk_queue_reset_heap(rcmd, desc_va);
+      struct hk_cs *cs = rcmd->current_cs.post_gfx;
+      CHECK(cs != NULL && cs->imm_writes.size == sizeof(struct libagx_imm_write));
+      const struct libagx_imm_write *imm = cs->imm_writes.data;
+      CHECK(imm->kind == LIBAGX_IMM_WRITE_HEAP_RESET);
+      CHECK(imm->address == desc_va);
+      CHECK(imm->address + imm->value ==
+            f.dev.rodata.heap_overflow_addr + s * sizeof(uint32_t));
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &rcmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &f.pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&rcmd->large_bos);
+   free(rcmd);
+
+   /* Allocate slots 0, 1, 2. Stamp sentinel GPU fields into slots 0 and 2 and
+    * heap_overflow[], then resize slot 1 and verify ONLY slot 1's 128B slice is
+    * flushed and neighbor bytes are bit-for-bit untouched. */
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 3);
+   for (unsigned i = 0; i < 3; ++i)
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]) && cbs[i].heap_slot == i);
+
+   fixture_heap_desc(&f, 0)->bottom = 0x11223344u;
+   fixture_heap_desc(&f, 0)->large_demand = 0x55667788u;
+   fixture_heap_desc(&f, 0)->refused = 0x1u;
+   fixture_heap_desc(&f, 2)->bottom = 0x99aabbccu;
+   fixture_heap_desc(&f, 2)->large_demand = 0xddeeff00u;
+   fixture_heap_desc(&f, 2)->refused = 0x2u;
+   uint8_t snap_slot0[HK_HEAP_DESC_STRIDE_B];
+   uint8_t snap_slot2[HK_HEAP_DESC_STRIDE_B];
+   memcpy(snap_slot0, f.rodata_map + hk_heap_desc_offset(0), sizeof(snap_slot0));
+   memcpy(snap_slot2, f.rodata_map + hk_heap_desc_offset(2), sizeof(snap_slot2));
+   f.dev.rodata.heap_overflow[0] = 0xdeadbeefu;
+
+   f.dev.heap_slot_size_B = 256 * MIB;
+   cmd_reset(&cbs[1]);
+   f.dev.heap_next_slot = 1;
+   reset_flush_recs();
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[1]));
+   CHECK(cbs[1].heap_slot == 1 && f.dev.heap_slot_bytes[1] == 256 * MIB);
+
+   CHECK(p_atomic_read(&flush_rec_count) == 1);
+   CHECK(flushed_exact(f.rodata_map + hk_heap_desc_offset(1),
+                       HK_HEAP_DESC_STRIDE_B));
+   CHECK(memcmp(f.rodata_map + hk_heap_desc_offset(0), snap_slot0,
+                sizeof(snap_slot0)) == 0);
+   CHECK(memcmp(f.rodata_map + hk_heap_desc_offset(2), snap_slot2,
+                sizeof(snap_slot2)) == 0);
+   CHECK(f.dev.rodata.heap_overflow[0] == 0xdeadbeefu);
+
+   for (unsigned i = 0; i < 3; ++i)
+      cmd_reset(&cbs[i]);
+   free(cbs);
+   fixture_fini(&f);
+}
+
+/* Reproduces the M5 Max multi-queue GPU VM page fault:
+ * A slot's CPU lease count has dropped to 0 (e.g. after soft-fault recovery or
+ * early CB reset where host quiesce drained only the submit worker), while the
+ * GPU is still executing dev->heap_slot_users[slot] (or a submit thread holds
+ * user->lock). Resize MUST refuse to touch that slot, MUST NOT treat GPU-busy
+ * as OOM (so a later idle GPU-complete slot still resizes), and MUST succeed
+ * once GPU progress passes user->point. */
+static void
+test_multiqueue_gpu_busy_refuses_resize(void)
+{
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   fixture_add_queue(&f, 0, 0, MEDIUM, 0);
+   fixture_add_queue(&f, 0, 1, MEDIUM, 0);
+   f.dev.heap_slot_reuse_enabled = hk_device_has_single_heap_queue(&f.dev);
+   CHECK(!f.dev.heap_slot_reuse_enabled);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512 * MIB;
+
+   struct hk_queue *q0 = &f.queues[0];
+   struct hk_queue *q1 = &f.queues[1];
+   q0->drm.timeline_value = 10;
+   q0->drm.submitted_timeline_value = 10;
+   q0->drm.signalled_value = 8;
+   fake_syncobj_set(q0->drm.syncobj, 9, 0);
+
+   q1->drm.timeline_value = 20;
+   q1->drm.submitted_timeline_value = 20;
+   q1->drm.signalled_value = 20;
+   fake_syncobj_set(q1->drm.syncobj, 20, 0);
+
+   /* Populate all 8 slots at 128 MiB, then reset slots 0, 1, 2 so their CPU
+    * heap_leases drop to 0 while slots 3..7 stay leased. */
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, HK_HEAP_SLOTS + 4);
+   struct agx_bo *orig[HK_HEAP_SLOTS];
+   for (unsigned i = 0; i < HK_HEAP_SLOTS; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]) && cbs[i].heap_slot == i);
+      orig[i] = f.dev.heap_slots[i];
+   }
+   cmd_reset(&cbs[0]);
+   cmd_reset(&cbs[1]);
+   cmd_reset(&cbs[2]);
+   CHECK(f.dev.heap_leases[0] == 0 && f.dev.heap_leases[1] == 0 &&
+         f.dev.heap_leases[2] == 0);
+
+   /* Grow target size to 256 MiB. */
+   f.dev.rodata.heap_overflow[0] = 128;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+
+   /* Slot 0: heap_leases[0] == 0, but GPU is at 9 < user->point (10).
+    * Slot 1: heap_leases[1] == 0, and submit thread holds user->lock!
+    * Slot 2: heap_leases[2] == 0, and q1 completed point 20 (GPU-idle). */
+   f.dev.heap_slot_users[0].queue = q0;
+   f.dev.heap_slot_users[0].point = 10;
+   f.dev.heap_slot_users[1].queue = q1;
+   f.dev.heap_slot_users[1].point = 20;
+   simple_mtx_lock(&f.dev.heap_slot_users[1].lock);
+   f.dev.heap_slot_users[2].queue = q1;
+   f.dev.heap_slot_users[2].point = 20;
+
+   const uint32_t unrefs_before = fake_bo_unref_calls;
+   f.dev.heap_next_slot = 0;
+   struct hk_cmd_buffer *probe = &cbs[HK_HEAP_SLOTS];
+   CHECK(hk_cmd_ensure_geometry_heap(probe));
+
+   /* Slots 0 (GPU busy) and 1 (lock busy) must be skipped untouched without
+    * blocking or poisoning alloc_failed; slot 2 (GPU complete) is resized! */
+   CHECK(probe->heap_slot == 2);
+   CHECK(f.dev.heap_slots[0] == orig[0] && f.dev.heap_slot_bytes[0] == 128 * MIB);
+   CHECK(fixture_heap_desc(&f, 0)->base == orig[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->size == 128 * MIB);
+   CHECK(f.dev.heap_slot_users[0].queue == q0 &&
+         f.dev.heap_slot_users[0].point == 10);
+   CHECK(f.dev.heap_slots[1] == orig[1] && f.dev.heap_slot_bytes[1] == 128 * MIB);
+   CHECK(fixture_heap_desc(&f, 1)->base == orig[1]->va->addr);
+   CHECK(fixture_heap_desc(&f, 1)->size == 128 * MIB);
+   CHECK(f.dev.heap_slots[2] != orig[2] && f.dev.heap_slot_bytes[2] == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 2)->size == 256 * MIB);
+   CHECK(f.dev.heap_slot_users[2].queue == NULL);
+   CHECK(fake_bo_unref_calls == unrefs_before);
+
+   /* Release user->lock on slot 1 while slot 0 is still GPU-incomplete:
+    * slot 0 is still refused; slot 1 now resizes cleanly. */
+   simple_mtx_unlock(&f.dev.heap_slot_users[1].lock);
+   f.dev.heap_next_slot = 0;
+   struct hk_cmd_buffer *probe2 = &cbs[HK_HEAP_SLOTS + 1];
+   CHECK(hk_cmd_ensure_geometry_heap(probe2));
+   CHECK(probe2->heap_slot == 1);
+   CHECK(f.dev.heap_slots[0] == orig[0] && f.dev.heap_slot_bytes[0] == 128 * MIB);
+   CHECK(f.dev.heap_slots[1] != orig[1] && f.dev.heap_slot_bytes[1] == 256 * MIB);
+   CHECK(f.dev.heap_slot_users[1].queue == NULL);
+
+   /* Even if every other slot is leased or busy, slot 0 must NOT be resized
+    * while drmSyncobjQuery reports 9 < 10. */
+   f.dev.heap_next_slot = 0;
+   struct hk_cmd_buffer *probe3 = &cbs[HK_HEAP_SLOTS + 2];
+   CHECK(hk_cmd_ensure_geometry_heap(probe3));
+   CHECK(f.dev.heap_slots[0] == orig[0] && f.dev.heap_slot_bytes[0] == 128 * MIB);
+   CHECK(probe3->heap_slot == 1); /* prefers already-grown 256 MiB slot 1 */
+
+   /* Now advance q0's kernel completion to 10 (via drmSyncobjQuery): slot 0
+    * becomes GPU-idle and resizes cleanly to 256 MiB. */
+   fake_syncobj_set(q0->drm.syncobj, 10, 0);
+   f.dev.heap_next_slot = 0;
+   struct hk_cmd_buffer *probe4 = &cbs[HK_HEAP_SLOTS + 3];
+   CHECK(hk_cmd_ensure_geometry_heap(probe4));
+   CHECK(probe4->heap_slot == 0);
+   CHECK(f.dev.heap_slots[0] != orig[0] && f.dev.heap_slot_bytes[0] == 256 * MIB);
+   CHECK(fixture_heap_desc(&f, 0)->base == f.dev.heap_slots[0]->va->addr);
+   CHECK(fixture_heap_desc(&f, 0)->size == 256 * MIB);
+   CHECK(f.dev.heap_slot_users[0].queue == NULL);
+
+   for (unsigned i = 0; i < HK_HEAP_SLOTS + 4; ++i)
+      cmd_reset(&cbs[i]);
+   check_no_leases(&f.dev);
+   free(cbs);
+   fixture_fini(&f);
+}
+
+/* Verify deferred BO retirement on dev->heap_retired_bos:
+ * - Replaced BO stays alive/referenced across resize.
+ * - Lazy reap waits until EVERY live backing queue passes its retirement-time
+ *   timeline snapshot (and !hk_device_lost_or_vm_error(dev)).
+ * - Remaining un-reaped retired BOs are freed in hk_device_finish_geometry_heaps()
+ *   (called from hk_DestroyDevice() after all queues are finished). */
+static void
+test_deferred_bo_retirement(void)
+{
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   fixture_add_queue(&f, 0, 0, MEDIUM, 0);
+   fixture_add_queue(&f, 0, 1, MEDIUM, 0);
+   f.dev.heap_slot_reuse_enabled = hk_device_has_single_heap_queue(&f.dev);
+   CHECK(!f.dev.heap_slot_reuse_enabled);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512 * MIB;
+
+   struct hk_queue *q0 = &f.queues[0];
+   struct hk_queue *q1 = &f.queues[1];
+   q0->drm.timeline_value = 5;
+   q0->drm.submitted_timeline_value = 5;
+   q0->drm.signalled_value = 5;
+   fake_syncobj_set(q0->drm.syncobj, 5, 0);
+
+   /* q1 has in-flight work at timeline_value == 12 (completed only at 10). */
+   q1->drm.timeline_value = 12;
+   q1->drm.submitted_timeline_value = 12;
+   q1->drm.signalled_value = 10;
+   fake_syncobj_set(q1->drm.syncobj, 10, 0);
+
+   struct hk_cmd_buffer *cmd = cmd_alloc(&f);
+   CHECK(hk_cmd_ensure_geometry_heap(cmd) && cmd->heap_slot == 0);
+   struct agx_bo *old0 = f.dev.heap_slots[0];
+   f.dev.heap_slot_users[0].queue = q0;
+   f.dev.heap_slot_users[0].point = 5;
+
+   /* Grow to 256 MiB and resize idle, GPU-complete slot 0. */
+   f.dev.rodata.heap_overflow[0] = 128;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+   cmd_reset(cmd);
+   f.dev.heap_next_slot = 0;
+
+   const uint32_t unrefs0 = fake_bo_unref_calls;
+   CHECK(hk_cmd_ensure_geometry_heap(cmd) && cmd->heap_slot == 0);
+   struct agx_bo *mid0 = f.dev.heap_slots[0];
+   CHECK(mid0 != old0 && f.dev.heap_slot_bytes[0] == 256 * MIB);
+   CHECK(fake_bo_unref_calls == unrefs0);
+   CHECK(p_atomic_read(&old0->refcnt) == 1);
+   CHECK(f.dev.heap_retired_bos != NULL);
+   CHECK(f.dev.heap_retired_bos->bo == old0);
+   CHECK(f.dev.heap_retired_bos->queue_count == 2);
+
+   /* q0 passed 5, but q1 is still at 10 < 12 -> reap MUST keep old0 alive. */
+   hk_device_reap_retired_heap_bos(&f.dev);
+   CHECK(fake_bo_unref_calls == unrefs0);
+   CHECK(p_atomic_read(&old0->refcnt) == 1);
+   CHECK(f.dev.heap_retired_bos != NULL);
+
+   /* Advance q1 to 12, but simulate VM error -> reap MUST still keep old0. */
+   fake_syncobj_set(q1->drm.syncobj, 12, 0);
+   int32_t vm_err = 1;
+   f.dev.vm_status_mirror.word = &vm_err;
+   hk_device_reap_retired_heap_bos(&f.dev);
+   CHECK(fake_bo_unref_calls == unrefs0);
+   CHECK(p_atomic_read(&old0->refcnt) == 1);
+   f.dev.vm_status_mirror.word = NULL;
+
+   /* Device healthy and both q0 (>= 5) and q1 (>= 12) passed -> reap frees old0! */
+   hk_device_reap_retired_heap_bos(&f.dev);
+   CHECK(fake_bo_unref_calls == unrefs0 + 1);
+   CHECK(p_atomic_read(&old0->refcnt) == 0);
+   CHECK(f.dev.heap_retired_bos == NULL);
+
+   /* Grow again to 512 MiB with q1 busy at 20 (completed 15): mid0 stays
+    * retired until hk_device_finish_geometry_heaps() (hk_DestroyDevice()). */
+   q1->drm.timeline_value = 20;
+   q1->drm.submitted_timeline_value = 20;
+   fake_syncobj_set(q1->drm.syncobj, 15, 0);
+   f.dev.rodata.heap_overflow[0] = 256;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB);
+   cmd_reset(cmd);
+   f.dev.heap_next_slot = 0;
+   CHECK(hk_cmd_ensure_geometry_heap(cmd) && cmd->heap_slot == 0);
+   struct agx_bo *final0 = f.dev.heap_slots[0];
+   CHECK(final0 != mid0 && f.dev.heap_slot_bytes[0] == 512 * MIB);
+   CHECK(p_atomic_read(&mid0->refcnt) == 1);
+   CHECK(f.dev.heap_retired_bos != NULL && f.dev.heap_retired_bos->bo == mid0);
+   cmd_reset(cmd);
+   CHECK(p_atomic_read(&mid0->refcnt) == 1); /* q1 still at 15 < 20 */
+
+   /* Mirror hk_DestroyDevice(): queues finish first, then geometry heaps drain
+    * all active slots and remaining retired BOs cleanly. */
+   fixture_clear_queues(&f);
+   const uint32_t unrefs_pre_fini = fake_bo_unref_calls;
+   hk_device_finish_geometry_heaps(&f.dev);
+   CHECK(f.dev.heap_slots[0] == NULL);
+   CHECK(f.dev.heap_retired_bos == NULL);
+   CHECK(p_atomic_read(&final0->refcnt) == 0);
+   CHECK(p_atomic_read(&mid0->refcnt) == 0);
+   CHECK(fake_bo_unref_calls == unrefs_pre_fini + 2);
+
+   free(cmd);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1599,5 +2172,8 @@ main(void)
    test_overflow_grows_slots();
    test_heap_rodata_writeback();
    test_m5_heap_reset_recording_path();
+   test_heap_desc_stride_isolation();
+   test_multiqueue_gpu_busy_refuses_resize();
+   test_deferred_bo_retirement();
    return 0;
 }

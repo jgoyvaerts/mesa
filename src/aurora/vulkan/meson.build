@@ -4462,7 +4462,7 @@ if with_tests
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=__vk_log_impl',
       '-Wl,--wrap=_vk_device_set_lost', '-Wl,--wrap=os_time_get_nano',
-      '-Wl,--wrap=util_flush_inval_range']),
+      '-Wl,--wrap=util_flush_inval_range', '-Wl,--wrap=drmSyncobjQuery']),
     timeout : 30, suite : ['asahi'])
   test('hk_code_heap', executable('hk_code_heap_test',
     files('tests/test-hk-code-heap.c'),

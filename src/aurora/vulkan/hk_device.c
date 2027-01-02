@@ -235,7 +235,10 @@ hk_upload_rodata(struct hk_device *dev)
     * hk_device_grow_geometry_heap()) do not fault on non-cacheable memory on
     * AArch64.
     */
-   const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
+   static_assert(HK_HEAP_DESC_STRIDE_B >= sizeof(struct poly_heap) &&
+                    (HK_HEAP_DESC_STRIDE_B % 128u) == 0,
+                 "geometry heap descriptors must be 128-byte cacheline isolated");
+   const size_t heap_descs_B = HK_HEAP_SLOTS * HK_HEAP_DESC_STRIDE_B;
    const size_t heap_overflow_B = HK_HEAP_SLOTS * sizeof(uint32_t);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
                                        heap_descs_B + heap_overflow_B,
@@ -2617,8 +2620,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.heap_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.indexed_heap_pointers_bo);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
-   for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
-      agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
+   hk_device_finish_geometry_heaps(dev);
    simple_mtx_destroy(&dev->heap_lock);
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       simple_mtx_destroy(&dev->heap_slot_users[s].lock);

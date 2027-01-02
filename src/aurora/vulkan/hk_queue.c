@@ -5755,7 +5755,7 @@ hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
 
 /* Query the queue timeline's signalled point, short-circuiting through the
  * cached monotonic lower bound whenever it already covers `target`. */
-static bool
+bool
 hk_queue_query_progress(struct hk_device *dev, struct hk_queue *queue,
                         uint64_t target, struct hk_queue_done_cache *cache,
                         uint64_t *done_out)

@@ -863,9 +863,11 @@ hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
 
    /* Each slot reports into its own word, so the driver knows which slot
     * overflowed (hk_device_grow_geometry_heap()). */
+   assert(heap_addr >= dev->rodata.heap &&
+          (heap_addr - dev->rodata.heap) % HK_HEAP_DESC_STRIDE_B == 0);
    const uint64_t slot =
-      (heap_addr - dev->rodata.heap) / sizeof(struct poly_heap);
-   assert(heap_addr >= dev->rodata.heap && slot < HK_HEAP_SLOTS);
+      (heap_addr - dev->rodata.heap) / HK_HEAP_DESC_STRIDE_B;
+   assert(slot < HK_HEAP_SLOTS);
    const struct libagx_imm_write imm = {
       .address = heap_addr,
       .value = (uint32_t)(dev->rodata.heap_overflow_addr +
