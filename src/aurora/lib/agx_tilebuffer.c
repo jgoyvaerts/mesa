@@ -655,11 +655,13 @@ void
 agx_tilebuffer_pack_usc(struct agx_tilebuffer_layout *tib)
 {
    /* USC_SHARED belongs to the legacy pipeline and can encode at most
-    * 64 KiB. Native imageblock layouts, and G18's larger resident tiles, use
-    * Ioto imageblock records built from the full layout below, not this
-    * packed USC record. Leave it empty rather than truncating the allocation
-    * or overflowing groups(256). */
-   if (tib->native_imageblock || agx_tilebuffer_total_size(tib) > 65536) {
+    * 64 KiB and 120 bytes per sample (4-bit sample_stride_in_8_bytes).
+    * Native imageblock layouts, and G18's larger resident tiles, use Ioto
+    * imageblock records built from the full layout below, not this packed
+    * USC record. Leave it empty rather than truncating the allocation,
+    * overflowing sample_stride_in_8_bytes, or overflowing groups(256). */
+   if (tib->native_imageblock || agx_tilebuffer_total_size(tib) > 65536 ||
+       tib->sample_size_B > MAX_ENCODABLE_BYTES_PER_SAMPLE) {
       memset(&tib->usc, 0, sizeof(tib->usc));
       return;
    }
