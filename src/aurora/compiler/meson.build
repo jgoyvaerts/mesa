@@ -1031,6 +1031,7 @@ if with_tests
          'test/test-normflt-dot-scale.cpp',
          'test/test-sink-frag-sample-uses.cpp',
          'test/test-byte-swap.cpp',
+         'test/test-fuse-sign-select.cpp',
          'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',
          'test/test-workgroup-split.cpp',

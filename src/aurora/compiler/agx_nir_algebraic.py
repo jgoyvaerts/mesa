@@ -829,6 +829,24 @@ opt_ffma_offset_cancel = [
      ('fadd', 'a', ('fneg', 'b'))),
 ]
 
+# x + (c ? -s : s) -> ffma(s, c ? -1.0 : 1.0, x). Selects have no source
+# negation, so the negated arm costs an instruction. Octahedral normal decoding
+# shares one negation between two selects, so it may have several uses.
+#
+# Multiplying by +/-1.0 is exact and applies the sign to zeros and infinities
+# too, so the FMA rounds the same sum as the FADD. A sum of two floats in the
+# subnormal range is exact, so it does not matter whether tininess is detected
+# before or after rounding. This needs no fast-math flags, and holds after the
+# rounding mode and denormal lowerings.
+fuse_sign_select = []
+for sign, arms in [(-1.0, (('fneg', b), b)), (1.0, (b, ('fneg', b)))]:
+    select = ('bcsel(is_used_once)', c, *arms)
+    fuse_sign_select += [
+        (('fadd@32', a, select), ('ffma', b, ('bcsel', c, sign, -sign), a)),
+        (('fadd@32', a, ('fneg(is_used_once)', select)),
+         ('ffma', b, ('bcsel', c, -sign, sign), a)),
+    ]
+
 opt_flrp_contract = [
     (('~ffma(nnan,ninf,nsz)',
       ('~fadd(nnan,ninf,nsz)', 1.0, ('fneg', 't')), 'a',
@@ -1707,12 +1725,32 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
              'r > 0 && r < 32 && l == 32 - r && (uint32_t)(bias << l) == offset')),
     ]
 
+    # A right shift whose vacated high bits are filled from a constant is a
+    # funnel shift with that constant as the high word. The common case is
+    # (x >> 9) | 0x3f800000, which turns random bits into a float in [1, 2).
+    # A constant bit that overlaps the shifted value needs the OR.
+    fuse_extr_const = []
+    for shifted, count in [
+        (('ushr(is_used_once)', 'a@32', '#s(uint)'), 's'),
+        (('extract_u16(is_used_once)', 'a@32', 1), 16),
+        (('extract_u8(is_used_once)', 'a@32', 3), 24),
+    ]:
+        fuse_extr_const += [
+            (('ior', shifted, '#k(uint)'),
+             ('extr_agx', a, ('ushr', 'k', ('isub', 32, count)), count, 0),
+             nir_algebraic.TransformCondExpr(
+                 f'{count} > 0 && {count} < 32 && '
+                 f'(k & BITFIELD64_MASK(32 - {count})) == 0')),
+        ]
+
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_u16_layer", fold_u16_layer).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
-                                      fuse_extr + rotate_add + fuse_ubfe +
+                                      fuse_extr + rotate_add +
+                                      fuse_extr_const + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +
+                                      fuse_sign_select +
                                       opt_flrp_contract +
                                       opt_isfinite +
                                       opt_ffma_offset_cancel +
