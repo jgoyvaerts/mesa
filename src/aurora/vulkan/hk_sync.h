@@ -805,7 +805,347 @@ hk_sync_image_bloom(uint64_t key)
    h ^= h >> 33;
    h *= UINT64_C(0xff51afd7ed558ccd);
    h ^= h >> 33;
+   h *= UINT64_C(0xc4ceb9fe1a85ec53);
+   h ^= h >> 33;
    return UINT64_C(1) << (h & 63);
+}
+
+#define HK_SYNC_MAX_VA_RANGES 32u
+
+struct hk_sync_va_range {
+   uint64_t lo;
+   uint64_t hi;
+};
+
+/* Sorted, coalesced non-overlapping GPU VA half-open intervals [lo, hi).
+ * When exact is false the accessed set is unknown and overlaps everything. */
+struct hk_sync_va_ranges {
+   struct hk_sync_va_range r[HK_SYNC_MAX_VA_RANGES];
+   uint8_t count;
+   bool exact;
+   bool coarsened; /* At least one gap was folded into a covering range. */
+};
+
+static inline void
+hk_sync_va_ranges_init_exact(struct hk_sync_va_ranges *v)
+{
+   v->count = 0;
+   v->exact = true;
+   v->coarsened = false;
+}
+
+static inline void
+hk_sync_va_ranges_poison(struct hk_sync_va_ranges *v)
+{
+   v->count = 0;
+   v->exact = false;
+   v->coarsened = false;
+}
+
+static inline bool
+hk_sync_va_ranges_add(struct hk_sync_va_ranges *v, uint64_t lo, uint64_t hi)
+{
+   if (!v->exact)
+      return false;
+   if (lo == hi)
+      return true;
+   if (!lo || lo > hi) {
+      hk_sync_va_ranges_poison(v);
+      return false;
+   }
+
+   unsigned i = 0;
+   while (i < v->count && v->r[i].hi < lo)
+      ++i;
+
+   unsigned j = i;
+   while (j < v->count && v->r[j].lo <= hi) {
+      if (v->r[j].lo < lo)
+         lo = v->r[j].lo;
+      if (v->r[j].hi > hi)
+         hi = v->r[j].hi;
+      ++j;
+   }
+
+   if (j > i) {
+      v->r[i].lo = lo;
+      v->r[i].hi = hi;
+      const unsigned merged = j - i - 1u;
+      if (merged > 0) {
+         for (unsigned k = j; k < v->count; ++k)
+            v->r[k - merged] = v->r[k];
+         v->count -= (uint8_t)merged;
+      }
+      return true;
+   }
+
+   if (v->count >= HK_SYNC_MAX_VA_RANGES) {
+      /* Preserve soundness (exact = true) by coalescing the two adjacent
+       * intervals with the smallest VA gap across the sorted intervals.
+       * The resulting set is a conservative superset of all added intervals
+       * and can only preserve barriers, never drop one. */
+      v->coarsened = true;
+      struct hk_sync_va_range tmp[HK_SYNC_MAX_VA_RANGES + 1];
+      for (unsigned k = 0; k < i; ++k)
+         tmp[k] = v->r[k];
+      tmp[i] = (struct hk_sync_va_range){lo, hi};
+      for (unsigned k = i; k < HK_SYNC_MAX_VA_RANGES; ++k)
+         tmp[k + 1] = v->r[k];
+
+      unsigned best = 0;
+      uint64_t best_gap = tmp[1].lo - tmp[0].hi;
+      for (unsigned p = 1; p < HK_SYNC_MAX_VA_RANGES; ++p) {
+         const uint64_t gap = tmp[p + 1].lo - tmp[p].hi;
+         if (gap < best_gap) {
+            best_gap = gap;
+            best = p;
+         }
+      }
+      tmp[best].hi = tmp[best + 1].hi;
+      for (unsigned k = 0; k <= best; ++k)
+         v->r[k] = tmp[k];
+      for (unsigned k = best + 1; k < HK_SYNC_MAX_VA_RANGES; ++k)
+         v->r[k] = tmp[k + 1];
+      return true;
+   }
+   for (unsigned k = v->count; k > i; --k)
+      v->r[k] = v->r[k - 1];
+   v->r[i].lo = lo;
+   v->r[i].hi = hi;
+   v->count++;
+   return true;
+}
+
+static inline bool
+hk_sync_va_ranges_add_size(struct hk_sync_va_ranges *v, uint64_t addr,
+                           uint64_t size)
+{
+   if (!v->exact)
+      return false;
+   if (!size)
+      return true;
+   uint64_t hi = 0;
+   if (!addr || __builtin_add_overflow(addr, size, &hi)) {
+      hk_sync_va_ranges_poison(v);
+      return false;
+   }
+   return hk_sync_va_ranges_add(v, addr, hi);
+}
+
+static inline void
+hk_sync_va_ranges_merge(struct hk_sync_va_ranges *dst,
+                        const struct hk_sync_va_ranges *src)
+{
+   if (!dst->exact || !src->exact) {
+      hk_sync_va_ranges_poison(dst);
+      return;
+   }
+   dst->coarsened |= src->coarsened;
+   for (unsigned i = 0; i < src->count; ++i) {
+      if (!hk_sync_va_ranges_add(dst, src->r[i].lo, src->r[i].hi))
+         return;
+   }
+}
+
+static inline bool
+hk_sync_va_ranges_overlap(const struct hk_sync_va_ranges *a,
+                          const struct hk_sync_va_ranges *b)
+{
+   if (!a->exact || !b->exact)
+      return true;
+   unsigned i = 0, j = 0;
+   while (i < a->count && j < b->count) {
+      if (a->r[i].hi <= b->r[j].lo)
+         ++i;
+      else if (b->r[j].hi <= a->r[i].lo)
+         ++j;
+      else
+         return true;
+   }
+   return false;
+}
+
+/* An unordered read or write must not share even the last cache line of
+ * another access. Ranges are non-empty and half-open, so compare the line
+ * of the last byte without rounding the exclusive end past UINT64_MAX.
+ * Non-empty entries in r[0..n-1] must be sorted by non-decreasing lo; any
+ * unsorted input fails closed (returns true). */
+static inline bool
+hk_sync_va_ranges_overlap_cl_array(const struct hk_sync_va_ranges *a,
+                                   const struct hk_sync_va_range *r, unsigned n)
+{
+   if (!a->exact)
+      return true;
+   if (n && !r)
+      return true;
+   unsigned i = 0, j = 0;
+   uint64_t prev_lo = 0;
+   while (j < n) {
+      if (r[j].lo == r[j].hi) {
+         ++j;
+         continue;
+      }
+      if (!r[j].lo || r[j].lo > r[j].hi)
+         return true;
+      if (r[j].lo < prev_lo)
+         return true;
+      if (i >= a->count) {
+         prev_lo = r[j].lo;
+         ++j;
+         continue;
+      }
+      if ((a->r[i].hi - 1) / 128 < r[j].lo / 128)
+         ++i;
+      else if ((r[j].hi - 1) / 128 < a->r[i].lo / 128) {
+         prev_lo = r[j].lo;
+         ++j;
+      } else
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+hk_sync_va_ranges_overlap_cl(const struct hk_sync_va_ranges *a,
+                             const struct hk_sync_va_ranges *b)
+{
+   return !a->exact || !b->exact ||
+          hk_sync_va_ranges_overlap_cl_array(a, b->r, b->count);
+}
+
+static inline bool
+hk_sync_va_ranges_overlap_4b(const struct hk_sync_va_ranges *a,
+                             const struct hk_sync_va_ranges *b)
+{
+   if (!a->exact || !b->exact)
+      return true;
+   unsigned i = 0, j = 0;
+   while (i < a->count && j < b->count) {
+      const uint64_t alo = a->r[i].lo / 4;
+      const uint64_t ahi = (a->r[i].hi - 1) / 4;
+      const uint64_t blo = b->r[j].lo / 4;
+      const uint64_t bhi = (b->r[j].hi - 1) / 4;
+      if (ahi < blo)
+         ++i;
+      else if (bhi < alo)
+         ++j;
+      else
+         return true;
+   }
+   return false;
+}
+
+#define HK_SYNC_MAX_DEFERRED_BUF_SETS 16u
+
+#define HK_SYNC_BUF_KIND_UBO  (1u << 0)
+#define HK_SYNC_BUF_KIND_SSBO (1u << 1)
+#define HK_SYNC_BUF_KIND_ALL  (HK_SYNC_BUF_KIND_UBO | HK_SYNC_BUF_KIND_SSBO)
+
+struct hk_sync_deferred_buf_set {
+   const struct hk_descriptor_set *set;
+   uint64_t alloc_id;
+   uint64_t ssbo_binding_mask;
+   uint32_t stage_mask;
+   uint8_t buf_kind_mask;
+};
+
+struct hk_sync_deferred_buf_sets {
+   uint8_t count;
+   struct hk_sync_deferred_buf_set e[HK_SYNC_MAX_DEFERRED_BUF_SETS];
+};
+
+static inline bool
+hk_sync_deferred_buf_sets_add(struct hk_sync_deferred_buf_sets *dst,
+                              const struct hk_descriptor_set *set,
+                              uint64_t alloc_id, uint32_t stage_mask,
+                              uint8_t buf_kind_mask,
+                              uint64_t ssbo_binding_mask)
+{
+   if (!dst || !set || !alloc_id || !stage_mask || !buf_kind_mask)
+      return false;
+   const uint64_t eff_ssbo_mask =
+      (buf_kind_mask & HK_SYNC_BUF_KIND_SSBO) ? ssbo_binding_mask : 0ull;
+   for (unsigned i = 0; i < dst->count; ++i) {
+      if (dst->e[i].set == set && dst->e[i].alloc_id == alloc_id &&
+          dst->e[i].stage_mask == stage_mask) {
+         dst->e[i].buf_kind_mask |= buf_kind_mask;
+         dst->e[i].ssbo_binding_mask |= eff_ssbo_mask;
+         return true;
+      }
+   }
+   if (dst->count >= HK_SYNC_MAX_DEFERRED_BUF_SETS)
+      return false;
+   dst->e[dst->count++] = (struct hk_sync_deferred_buf_set){
+      .set = set,
+      .alloc_id = alloc_id,
+      .ssbo_binding_mask = eff_ssbo_mask,
+      .stage_mask = stage_mask,
+      .buf_kind_mask = buf_kind_mask,
+   };
+   return true;
+}
+
+static inline bool
+hk_sync_deferred_buf_sets_merge(struct hk_sync_deferred_buf_sets *dst,
+                                const struct hk_sync_deferred_buf_sets *src)
+{
+   if (!dst || !src)
+      return false;
+   for (unsigned i = 0; i < src->count; ++i) {
+      if (!hk_sync_deferred_buf_sets_add(dst, src->e[i].set,
+                                         src->e[i].alloc_id,
+                                         src->e[i].stage_mask,
+                                         src->e[i].buf_kind_mask,
+                                         src->e[i].ssbo_binding_mask))
+         return false;
+   }
+   return true;
+}
+
+#define HK_SYNC_MAX_DEFERRED_IMG_SETS 32u
+
+struct hk_sync_deferred_img_set {
+   const struct hk_descriptor_set *set;
+   uint64_t alloc_id;
+};
+
+struct hk_sync_deferred_img_sets {
+   uint8_t count;
+   struct hk_sync_deferred_img_set e[HK_SYNC_MAX_DEFERRED_IMG_SETS];
+};
+
+static inline bool
+hk_sync_deferred_img_sets_add(struct hk_sync_deferred_img_sets *dst,
+                              const struct hk_descriptor_set *set,
+                              uint64_t alloc_id)
+{
+   if (!dst || !set || !alloc_id)
+      return false;
+   for (unsigned i = 0; i < dst->count; ++i) {
+      if (dst->e[i].set == set && dst->e[i].alloc_id == alloc_id)
+         return true;
+   }
+   if (dst->count >= HK_SYNC_MAX_DEFERRED_IMG_SETS)
+      return false;
+   dst->e[dst->count++] = (struct hk_sync_deferred_img_set){
+      .set = set,
+      .alloc_id = alloc_id,
+   };
+   return true;
+}
+
+static inline bool
+hk_sync_deferred_img_sets_merge(struct hk_sync_deferred_img_sets *dst,
+                                const struct hk_sync_deferred_img_sets *src)
+{
+   if (!dst || !src)
+      return false;
+   for (unsigned i = 0; i < src->count; ++i) {
+      if (!hk_sync_deferred_img_sets_add(dst, src->e[i].set,
+                                         src->e[i].alloc_id))
+         return false;
+   }
+   return true;
 }
 
 struct hk_sync_vdm_att {

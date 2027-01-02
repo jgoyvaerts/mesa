@@ -841,12 +841,16 @@ destroy_target(const struct target *t)
 static struct target
 create_target_apart(enum kind kind, const struct target *from)
 {
+   struct target discarded[64];
+   unsigned ndiscarded = 0;
    struct target t = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
-   while (bloom(&t) == bloom(from)) {
-      const struct target next = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
-      destroy_target(&t);
-      t = next;
+   while (bloom(&t) == bloom(from) && ndiscarded < ARRAY_SIZE(discarded)) {
+      discarded[ndiscarded++] = t;
+      t = create_target(kind, VK_SAMPLE_COUNT_1_BIT);
    }
+   for (unsigned i = 0; i < ndiscarded; ++i)
+      destroy_target(&discarded[i]);
+   CHECK(bloom(&t) != bloom(from));
    return t;
 }
 
@@ -1645,12 +1649,18 @@ check_lazy_general_clear_and_carried_zs(VkCommandPool pool, VkSampler sampler,
    z_rt.view = bind_and_view(DEPTH, z_rt.image, z_rt.memory);
 
    /* Ensure other's bloom does not accidentally collide with z_rt or c_rt. */
-   struct target safe_src = create_target_apart(COLOR, &z_rt);
-   while (bloom(&safe_src) == bloom(&c_rt)) {
-      struct target next = create_target_apart(COLOR, &z_rt);
-      destroy_target(&safe_src);
-      safe_src = next;
+   struct target discarded[64];
+   unsigned ndiscarded = 0;
+   struct target safe_src = create_target(COLOR, VK_SAMPLE_COUNT_1_BIT);
+   while ((bloom(&safe_src) == bloom(&z_rt) ||
+           bloom(&safe_src) == bloom(&c_rt)) &&
+          ndiscarded < ARRAY_SIZE(discarded)) {
+      discarded[ndiscarded++] = safe_src;
+      safe_src = create_target(COLOR, VK_SAMPLE_COUNT_1_BIT);
    }
+   for (unsigned i = 0; i < ndiscarded; ++i)
+      destroy_target(&discarded[i]);
+   CHECK(bloom(&safe_src) != bloom(&z_rt) && bloom(&safe_src) != bloom(&c_rt));
    VkDescriptorSet safe_set = create_view_set(KNOWN, sampler, safe_src.view);
    VkDescriptorSet z_set = create_view_set(KNOWN, sampler, z_rt.view);
    VkDescriptorSet c_set = create_view_set(KNOWN, sampler, c_rt.view);
@@ -2499,20 +2509,24 @@ check_carry_non_att_visible_clears(VkCommandPool pool, VkSampler sampler,
    }
 
    /* Pick a sampled source whose bloom does not collide with any rt[0..3]. */
+   struct target discarded[64];
+   unsigned ndiscarded = 0;
    struct target safe_src = create_custom_target(
       COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
    uint64_t rts_bloom = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
       rts_bloom |= bloom(&rts[i]);
-   for (unsigned attempt = 0; attempt < 32 && (bloom(&safe_src) & rts_bloom);
-        ++attempt) {
-      struct target next = create_custom_target(
+   while ((bloom(&safe_src) & rts_bloom) &&
+          ndiscarded < ARRAY_SIZE(discarded)) {
+      discarded[ndiscarded++] = safe_src;
+      safe_src = create_custom_target(
          COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-      destroy_target(&safe_src);
-      safe_src = next;
    }
+   for (unsigned i = 0; i < ndiscarded; ++i)
+      destroy_target(&discarded[i]);
+   CHECK(!(bloom(&safe_src) & rts_bloom));
 
    VkDescriptorSet safe_set = create_view_set(KNOWN, sampler, safe_src.view);
    VkDescriptorSet rt0_set = create_view_set(KNOWN, sampler, rts[0].view);
