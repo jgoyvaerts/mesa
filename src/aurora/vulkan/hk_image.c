@@ -2747,6 +2747,35 @@ hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
           size_B >= HK_DEDICATED_IMAGE_MIN_B;
 }
 
+static VkSparseImageMemoryRequirements
+hk_fill_sparse_image_memory_reqs(const struct ail_layout *layout,
+                                 VkImageAspectFlags aspects, bool sliced_3d);
+
+static uint64_t
+hk_sparse_residency_size_B(const struct hk_image *image)
+{
+   assert(image->plane_count == 1);
+   const struct ail_layout *layout = &image->planes[0].layout;
+   const VkSparseImageMemoryRequirements reqs =
+      hk_fill_sparse_image_memory_reqs(
+         layout, image->vk.aspects, image->vk.image_type == VK_IMAGE_TYPE_3D);
+   const VkExtent3D gran = reqs.formatProperties.imageGranularity;
+
+   uint64_t total_blocks = 0;
+   for (unsigned l = 0; l < reqs.imageMipTailFirstLod; ++l) {
+      const uint64_t w_px = u_minify(layout->width_px, l);
+      const uint64_t h_px = u_minify(layout->height_px, l);
+      const uint64_t d_px =
+         layout->mipmapped_z ? u_minify(layout->depth_px, l) : layout->depth_px;
+
+      total_blocks += DIV_ROUND_UP(w_px, gran.width) *
+                      DIV_ROUND_UP(h_px, gran.height) *
+                      DIV_ROUND_UP(d_px, gran.depth);
+   }
+
+   return total_blocks * HK_SPARSE_ALIGN_B + reqs.imageMipTailSize;
+}
+
 static void
 hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
                                  VkImageAspectFlags aspects,
@@ -2786,10 +2815,17 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    }
 
    /* For sparse binding, we need to pad to the standard alignment so we don't
-    * clobber over things when we bind memory.
+    * clobber over things when we bind memory. For sparse residency, every
+    * standard 64 KiB block in levels < imageMipTailFirstLod consumes
+    * HK_SPARSE_ALIGN_B of backing memory in bind_hw_tile(), even for partial
+    * edge blocks or sub-standard-block levels, plus imageMipTailSize.
     */
    if (sparse) {
       size_B = align64(size_B, align_B);
+      if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+          image->plane_count == 1) {
+         size_B = MAX2(size_B, hk_sparse_residency_size_B(image));
+      }
    }
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;

@@ -2,12 +2,15 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xf86drm.h>
 
 #include "hk_buffer.h"
+#include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
@@ -1404,6 +1407,207 @@ check_msaa_1x4_and_depth_unbind(void)
    fini_rec_device(&dev);
 }
 
+static void
+check_sparse_residency_memory_reqs_bounds(void)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   assert(instance && pdev && dev);
+
+   struct agx_bo fill = {.uapi_handle = 0xf111};
+   struct agx_bo zero = {.uapi_handle = 0x2e00};
+   init_rec_device(instance, pdev, dev, &fill, &zero);
+
+   struct agx_bo backing_bo = {
+      .dev = &dev->dev,
+      .uapi_handle = 201,
+      .size = 4096 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory mem = {.bo = &backing_bo};
+   vk_object_base_init(&dev->vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+
+   const uint64_t sparse_block_B = 4u * AIL_PAGESIZE;
+   const struct {
+      const char *name;
+      VkImageType type;
+      VkFormat format;
+      enum pipe_format pfmt;
+      uint32_t width, height, depth, layers, levels, samples;
+      uint64_t expected_min_size_B;
+   } cases[] = {
+      /* 192x256 R32_UINT (gran 128x128): AIL=192 KiB, 2x2 std blocks=256 KiB. */
+      {"192x256_1x_r32u", VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
+       PIPE_FORMAT_R32_UINT, 192, 256, 1, 1, 1, 1, 4u * sparse_block_B},
+      /* 128x64 2x MSAA R32_UINT (1x4 gang, gran 64x128): AIL=64 KiB, 2 std blocks=128 KiB. */
+      {"128x64_2x_r32u_1x4gang", VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
+       PIPE_FORMAT_R32_UINT, 128, 64, 1, 1, 1, 2, 2u * sparse_block_B},
+      /* 256x256 9-mip R32_UINT (gran 128x128): levels 0..2 = 4+1+1 blocks + 64 KiB tail = 448 KiB. */
+      {"256x256_9mips_1x_r32u", VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
+       PIPE_FORMAT_R32_UINT, 256, 256, 1, 1, 9, 1, 7u * sparse_block_B},
+      /* 192x256x3 3D R32_UINT (gran 128x128x1): AIL=576 KiB, 2*2*3=12 std blocks=768 KiB. */
+      {"192x256x3_3d_r32u", VK_IMAGE_TYPE_3D, VK_FORMAT_R32_UINT,
+       PIPE_FORMAT_R32_UINT, 192, 256, 3, 1, 1, 1, 12u * sparse_block_B},
+      /* 192x256 3-layer 2D array R32_UINT (gran 128x128x1): 2*2*3=12 std blocks=768 KiB. */
+      {"192x256_3layers_2d_r32u", VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT,
+       PIPE_FORMAT_R32_UINT, 192, 256, 1, 3, 1, 1, 12u * sparse_block_B},
+   };
+
+   unsigned failures = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      struct hk_image *img = calloc(1, sizeof(*img));
+      assert(img != NULL);
+      vk_object_base_init(&dev->vk, &img->vk.base, VK_OBJECT_TYPE_IMAGE);
+      img->vk.image_type = cases[c].type;
+      img->vk.format = cases[c].format;
+      img->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img->vk.samples = cases[c].samples;
+      img->vk.mip_levels = cases[c].levels;
+      img->vk.array_layers = cases[c].layers;
+      img->vk.extent = (VkExtent3D){cases[c].width, cases[c].height, cases[c].depth};
+      img->vk.create_flags =
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+      img->plane_count = 1;
+      img->planes[0].layout = (struct ail_layout){
+         .width_px = cases[c].width,
+         .height_px = cases[c].height,
+         .depth_px = MAX2(cases[c].depth, cases[c].layers),
+         .levels = cases[c].levels,
+         .sample_count_sa = cases[c].samples,
+         .mipmapped_z = cases[c].type == VK_IMAGE_TYPE_3D,
+         .sparse_residency = true,
+         .tiling = AIL_TILING_GPU,
+         .format = cases[c].pfmt,
+      };
+      ail_make_miptree(&img->planes[0].layout);
+
+      struct agx_va va = {
+         .addr = UINT64_C(0x6000000),
+         .size_B = img->planes[0].layout.size_B,
+      };
+      img->planes[0].va = &va;
+      uint32_t *sstt = calloc(1, img->planes[0].layout.sparse_table_size_B);
+      assert(sstt != NULL);
+      struct agx_bo map_bo = {
+         .dev = &dev->dev,
+         ._map = sstt,
+         .size = img->planes[0].layout.sparse_table_size_B,
+      };
+      img->planes[0].sparse_map = &map_bo;
+
+      VkImageMemoryRequirementsInfo2 req_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = hk_image_to_handle(img),
+      };
+      VkMemoryRequirements2 mem_reqs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetImageMemoryRequirements2(hk_device_to_handle(dev), &req_info,
+                                     &mem_reqs);
+
+      VkImageSparseMemoryRequirementsInfo2 sparse_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = hk_image_to_handle(img),
+      };
+      uint32_t sparse_count = 1;
+      VkSparseImageMemoryRequirements2 sparse_reqs = {
+         .sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetImageSparseMemoryRequirements2(hk_device_to_handle(dev),
+                                           &sparse_info, &sparse_count,
+                                           &sparse_reqs);
+      assert(sparse_count == 1);
+
+      const VkSparseImageMemoryRequirements *sr = &sparse_reqs.memoryRequirements;
+      const VkExtent3D gran = sr->formatProperties.imageGranularity;
+      assert(mem_reqs.memoryRequirements.alignment == sparse_block_B);
+      assert(mem_reqs.memoryRequirements.size % sparse_block_B == 0);
+
+      uint64_t running_offset = 0;
+      for (uint32_t l = 0; l < sr->imageMipTailFirstLod; ++l) {
+         const uint32_t w = u_minify(cases[c].width, l);
+         const uint32_t h = u_minify(cases[c].height, l);
+         const uint32_t d =
+            cases[c].type == VK_IMAGE_TYPE_3D ? u_minify(cases[c].depth, l) : 1;
+         const uint64_t level_blocks_per_layer =
+            (uint64_t)DIV_ROUND_UP(w, gran.width) *
+            DIV_ROUND_UP(h, gran.height) * DIV_ROUND_UP(d, gran.depth);
+
+         for (uint32_t layer = 0; layer < cases[c].layers; ++layer) {
+            VkSparseImageMemoryBind bind = {
+               .subresource = {
+                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                  .mipLevel = l,
+                  .arrayLayer = layer,
+               },
+               .offset = {0, 0, 0},
+               .extent = {w, h, d},
+               .memory = hk_device_memory_to_handle(&mem),
+               .memoryOffset = running_offset,
+            };
+            VkSparseImageMemoryBindInfo bind_info = {
+               .image = hk_image_to_handle(img),
+               .bindCount = 1,
+               .pBinds = &bind,
+            };
+            struct vk_queue_submit submit = {
+               .image_bind_count = 1,
+               .image_binds = &bind_info,
+            };
+
+            rec_reset();
+            assert(hk_queue_submit_bind_sparse_memory(dev, &submit) == VK_SUCCESS);
+            assert(rec.calls >= 1);
+            for (unsigned op = 0; op < rec.last_count; ++op) {
+               const uint64_t end =
+                  rec.last_ops[op].offset + rec.last_ops[op].range;
+               if (end > mem_reqs.memoryRequirements.size) {
+                  fprintf(stderr,
+                          "FAIL [%s] level %u layer %u: emitted VM_BIND "
+                          "bo_offset=%" PRIu64 " range=%" PRIu64
+                          " exceeds VkMemoryRequirements.size=%" PRIu64 "\n",
+                          cases[c].name, l, layer,
+                          (uint64_t)rec.last_ops[op].offset,
+                          (uint64_t)rec.last_ops[op].range,
+                          (uint64_t)mem_reqs.memoryRequirements.size);
+                  failures++;
+                  break;
+               }
+            }
+            running_offset += level_blocks_per_layer * sparse_block_B;
+         }
+      }
+
+      const uint64_t total_required = running_offset + sr->imageMipTailSize;
+      if (total_required > mem_reqs.memoryRequirements.size ||
+          mem_reqs.memoryRequirements.size < cases[c].expected_min_size_B) {
+         fprintf(stderr,
+                 "FAIL [%s]: total sparse residency size %" PRIu64
+                 " (blocks=%" PRIu64 " + miptail=%" PRIu64
+                 ", expected>=%" PRIu64 ") exceeds VkMemoryRequirements.size %"
+                 PRIu64 "\n",
+                 cases[c].name, total_required, running_offset,
+                 sr->imageMipTailSize, cases[c].expected_min_size_B,
+                 mem_reqs.memoryRequirements.size);
+         failures++;
+      }
+
+      free(sstt);
+      vk_object_base_finish(&img->vk.base);
+      free(img);
+   }
+
+   assert(failures == 0);
+   simple_mtx_destroy(&mem.shader_reach.lock);
+   vk_object_base_finish(&mem.vk.base);
+   fini_rec_device(dev);
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 int
 main(void)
 {
@@ -1430,5 +1634,6 @@ main(void)
    check_abba_lock_order_concurrent();
    check_cross_resource_va_monotonic_and_ro_split();
    check_msaa_1x4_and_depth_unbind();
+   check_sparse_residency_memory_reqs_bounds();
    return 0;
 }
