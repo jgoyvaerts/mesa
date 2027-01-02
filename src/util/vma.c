@@ -33,7 +33,137 @@ struct util_vma_hole {
    struct rb_node rb_node;
    uint64_t offset;
    uint64_t size;
+   uint64_t max_size;
 };
+
+static inline uint64_t
+util_vma_rb_max_size(const struct rb_node *n)
+{
+   if (!n)
+      return 0;
+   return rb_node_data(struct util_vma_hole, n, rb_node)->max_size;
+}
+
+static void
+util_vma_hole_update_max_size(struct rb_node *n)
+{
+   struct util_vma_hole *hole =
+      rb_node_data(struct util_vma_hole, n, rb_node);
+   uint64_t max_size = hole->size;
+   if (n->left)
+      max_size = MAX2(max_size, util_vma_rb_max_size(n->left));
+   if (n->right)
+      max_size = MAX2(max_size, util_vma_rb_max_size(n->right));
+   hole->max_size = max_size;
+}
+
+static void
+util_vma_hole_propagate_max_size(struct util_vma_hole *hole)
+{
+   for (struct rb_node *n = &hole->rb_node; n != NULL;
+        n = rb_node_parent(n)) {
+      struct util_vma_hole *cur =
+         rb_node_data(struct util_vma_hole, n, rb_node);
+      uint64_t old_max = cur->max_size;
+      util_vma_hole_update_max_size(n);
+      if (cur->max_size == old_max)
+         break;
+   }
+}
+
+static struct util_vma_hole *
+util_vma_subtree_last_ge(struct rb_node *n, uint64_t min_size)
+{
+   if (!n || util_vma_rb_max_size(n) < min_size)
+      return NULL;
+
+   while (true) {
+      if (n->right && util_vma_rb_max_size(n->right) >= min_size) {
+         n = n->right;
+         continue;
+      }
+      struct util_vma_hole *hole =
+         rb_node_data(struct util_vma_hole, n, rb_node);
+      if (hole->size >= min_size)
+         return hole;
+      assert(n->left && util_vma_rb_max_size(n->left) >= min_size);
+      n = n->left;
+   }
+}
+
+static struct util_vma_hole *
+util_vma_prev_ge(struct util_vma_hole *hole, uint64_t min_size)
+{
+   struct rb_node *n = &hole->rb_node;
+
+   struct util_vma_hole *cand = util_vma_subtree_last_ge(n->left, min_size);
+   if (cand)
+      return cand;
+
+   struct rb_node *p = rb_node_parent(n);
+   while (p) {
+      if (n == p->right) {
+         struct util_vma_hole *ph =
+            rb_node_data(struct util_vma_hole, p, rb_node);
+         if (ph->size >= min_size)
+            return ph;
+         cand = util_vma_subtree_last_ge(p->left, min_size);
+         if (cand)
+            return cand;
+      }
+      n = p;
+      p = rb_node_parent(n);
+   }
+
+   return NULL;
+}
+
+static struct util_vma_hole *
+util_vma_subtree_first_ge(struct rb_node *n, uint64_t min_size)
+{
+   if (!n || util_vma_rb_max_size(n) < min_size)
+      return NULL;
+
+   while (true) {
+      if (n->left && util_vma_rb_max_size(n->left) >= min_size) {
+         n = n->left;
+         continue;
+      }
+      struct util_vma_hole *hole =
+         rb_node_data(struct util_vma_hole, n, rb_node);
+      if (hole->size >= min_size)
+         return hole;
+      assert(n->right && util_vma_rb_max_size(n->right) >= min_size);
+      n = n->right;
+   }
+}
+
+static struct util_vma_hole *
+util_vma_next_ge(struct util_vma_hole *hole, uint64_t min_size)
+{
+   struct rb_node *n = &hole->rb_node;
+
+   struct util_vma_hole *cand = util_vma_subtree_first_ge(n->right, min_size);
+   if (cand)
+      return cand;
+
+   struct rb_node *p = rb_node_parent(n);
+   while (p) {
+      if (n == p->left) {
+         struct util_vma_hole *ph =
+            rb_node_data(struct util_vma_hole, p, rb_node);
+         if (ph->size >= min_size)
+            return ph;
+         cand = util_vma_subtree_first_ge(p->right, min_size);
+         if (cand)
+            return cand;
+      }
+      n = p;
+      p = rb_node_parent(n);
+   }
+
+   return NULL;
+}
 
 static int
 util_vma_hole_cmp(const struct rb_node *a, const struct rb_node *b)
@@ -116,6 +246,15 @@ util_vma_heap_validate(struct util_vma_heap *heap)
       assert(hole->offset > 0);
       assert(hole->size > 0);
 
+      uint64_t expected_max = hole->size;
+      if (hole->rb_node.left)
+         expected_max = MAX2(expected_max,
+                             util_vma_rb_max_size(hole->rb_node.left));
+      if (hole->rb_node.right)
+         expected_max = MAX2(expected_max,
+                             util_vma_rb_max_size(hole->rb_node.right));
+      assert(hole->max_size == expected_max);
+
       free_size += hole->size;
 
       if (&hole->link == heap->holes.next) {
@@ -154,7 +293,8 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
    if (offset == hole->offset && size == hole->size) {
       /* Just get rid of the hole. */
       list_del(&hole->link);
-      rb_tree_remove(&heap->holes_tree, &hole->rb_node);
+      rb_augmented_tree_remove(&heap->holes_tree, &hole->rb_node,
+                               util_vma_hole_update_max_size);
       free(hole);
       goto done;
    }
@@ -164,6 +304,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
    if (waste == 0) {
       /* We allocated at the top.  Shrink the hole down. */
       hole->size -= size;
+      util_vma_hole_propagate_max_size(hole);
       goto done;
    }
 
@@ -171,6 +312,7 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
       /* We allocated at the bottom. Shrink the hole up. */
       hole->offset += size;
       hole->size -= size;
+      util_vma_hole_propagate_max_size(hole);
       goto done;
    }
 
@@ -180,17 +322,20 @@ util_vma_hole_alloc(struct util_vma_heap *heap,
    struct util_vma_hole *high_hole = calloc(1, sizeof(*hole));
    high_hole->offset = offset + size;
    high_hole->size = waste;
+   high_hole->max_size = waste;
 
    /* Adjust the hole to be the amount of space left at he bottom of the
     * original hole.
     */
    hole->size = offset - hole->offset;
+   util_vma_hole_propagate_max_size(hole);
 
    /* Place the new hole before the old hole so that the list is in order
     * from high to low.
     */
    list_addtail(&high_hole->link, &hole->link);
-   rb_tree_insert(&heap->holes_tree, &high_hole->rb_node, util_vma_hole_cmp);
+   rb_augmented_tree_insert(&heap->holes_tree, &high_hole->rb_node,
+                            util_vma_hole_cmp, util_vma_hole_update_max_size);
 
  done:
    heap->free_size -= size;
@@ -215,10 +360,10 @@ util_vma_heap_alloc(struct util_vma_heap *heap,
    }
 
    if (heap->alloc_high) {
-      util_vma_foreach_hole_safe(hole, heap) {
-         if (size > hole->size)
-            continue;
-
+      for (struct util_vma_hole *hole =
+              util_vma_subtree_last_ge(heap->holes_tree.root, size);
+           hole != NULL;
+           hole = util_vma_prev_ge(hole, size)) {
          /* Compute the offset as the highest address where a chunk of the
           * given size can be without going over the top of the hole.
           *
@@ -252,10 +397,10 @@ util_vma_heap_alloc(struct util_vma_heap *heap,
          return offset;
       }
    } else {
-      util_vma_foreach_hole_safe_rev(hole, heap) {
-         if (size > hole->size)
-            continue;
-
+      for (struct util_vma_hole *hole =
+              util_vma_subtree_first_ge(heap->holes_tree.root, size);
+           hole != NULL;
+           hole = util_vma_next_ge(hole, size)) {
          uint64_t offset = hole->offset;
 
          /* Align the offset */
@@ -381,30 +526,37 @@ util_vma_heap_free(struct util_vma_heap *heap,
 
    if (low_adjacent && high_adjacent) {
       /* Merge the two holes */
-      low_hole->size += size + high_hole->size;
       list_del(&high_hole->link);
-      rb_tree_remove(&heap->holes_tree, &high_hole->rb_node);
+      rb_augmented_tree_remove(&heap->holes_tree, &high_hole->rb_node,
+                               util_vma_hole_update_max_size);
+      low_hole->size += size + high_hole->size;
+      util_vma_hole_propagate_max_size(low_hole);
       free(high_hole);
    } else if (low_adjacent) {
       /* Merge into the low hole */
       low_hole->size += size;
+      util_vma_hole_propagate_max_size(low_hole);
    } else if (high_adjacent) {
       /* Merge into the high hole */
       high_hole->offset = offset;
       high_hole->size += size;
+      util_vma_hole_propagate_max_size(high_hole);
    } else {
       /* Neither hole is adjacent; make a new one */
       struct util_vma_hole *hole = calloc(1, sizeof(*hole));
 
       hole->offset = offset;
       hole->size = size;
+      hole->max_size = size;
 
       /* Add it after the high hole so we maintain high-to-low ordering */
       if (high_hole)
          list_add(&hole->link, &high_hole->link);
       else
          list_add(&hole->link, &heap->holes);
-      rb_tree_insert(&heap->holes_tree, &hole->rb_node, util_vma_hole_cmp);
+      rb_augmented_tree_insert(&heap->holes_tree, &hole->rb_node,
+                               util_vma_hole_cmp,
+                               util_vma_hole_update_max_size);
    }
 
    heap->free_size += size;
@@ -414,12 +566,7 @@ util_vma_heap_free(struct util_vma_heap *heap,
 uint64_t
 util_vma_heap_get_max_free_continuous_size(struct util_vma_heap *heap)
 {
-   uint64_t max_size = 0;
-   util_vma_foreach_hole_safe(hole, heap) {
-      max_size = MAX2(max_size, hole->size);
-   }
-
-   return max_size;
+   return util_vma_rb_max_size(heap->holes_tree.root);
 }
 
 void
