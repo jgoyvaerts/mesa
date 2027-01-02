@@ -8003,9 +8003,11 @@ hk_may_change_area(enum agx_chip chip, const struct hk_rendering_state *prev,
                    const VkRenderingInfo *next)
 {
    return agx_chip_native_agx3(chip) &&
-          (prev->area.offset.x || prev->area.offset.y) &&
-          (next->renderArea.offset.x || next->renderArea.offset.y) &&
           prev->color_att_count == 1 && next->colorAttachmentCount == 1 &&
+          (((prev->area.offset.x || prev->area.offset.y) &&
+            (next->renderArea.offset.x || next->renderArea.offset.y)) ||
+           (prev->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            !prev->cr.whole_attachments)) &&
           prev->color_att[0].iview ==
              hk_image_view_from_handle(next->pColorAttachments[0].imageView);
 }
@@ -8025,6 +8027,13 @@ hk_can_continue_area(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
        cs->cclear || att->initial_transition ||
        prev->m5_attachments_alias_image || prev->m5_attachments_reach_memory ||
        !hk_pass_merge_att_pnext_is_noop(next->pColorAttachments[0].pNext))
+      return false;
+
+   /* A partial load-op clear runs as a draw over a loaded tilebuffer.
+    * Keep it as the first and only command before the contained pass. */
+   if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+       (!att->clear || cs->stats.cmds != 1 || cs->m5_continued_pass ||
+        next->flags || next->pNext || next->pColorAttachments[0].pNext))
       return false;
 
    /* Unchanged bounds already have the first instance's tile waits. */

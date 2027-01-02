@@ -426,6 +426,34 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* Leave distinct colours in the draw, the clear-only border and
+   * untouched pixels in the very same tiles. */
+  const VkRect2D outer = {{0, 0}, {71, 74}};
+  const VkRect2D inner = {{0, 0}, {70, 57}};
+  CHECK(vkBeginCommandBuffer(
+     cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+  BARRIER(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  pass(outer, area_colour(3, true), true);
+  pass(inner, area_colour(4, false), false);
+  BARRIER(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  readback(img, buf, &whole);
+  for (uint32_t y = 0; y < H; y++) {
+    for (uint32_t x = 0; x < W; x++) {
+      uint32_t want = x < small.extent.width && y < small.extent.height
+                         ? area_colour(2, false) : area_colour(1, true);
+      if (x < outer.extent.width && y < outer.extent.height)
+        want = area_colour(3, true);
+      if (x < inner.extent.width && y < inner.extent.height)
+        want = area_colour(4, false);
+      if (px[y * W + x] != want && bad++ < 8)
+        fprintf(stderr, "nested clear (%u, %u): %08x, expected %08x\n", x, y,
+                px[y * W + x], want);
+    }
+  }
+
   /* Cost of a small-area pass on a large attachment. */
   const uint32_t big = 8192, timed = 1000;
   VkImage big_img;
