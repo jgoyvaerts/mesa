@@ -2082,7 +2082,8 @@ render_pack_fold_bridge_reqs(
       suffix ? suffix->vtx_indirect : cs->sync.vtx_indirect;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
-      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+      hk_sync_note_alias_att_bloom_ex(packet, source->sync.alias_att_bloom_gen,
+                                      source->sync.alias_buf_img_gen);
    struct hk_sync_dep left[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(left, packet->sync.req, sizeof(left));
    const struct hk_sync_dep left_cdm_vdm_ta = packet->sync.req_cdm_vdm_ta;
@@ -3069,7 +3070,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
-      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
+      hk_sync_note_alias_att_bloom_ex(packet, source->sync.alias_att_bloom_gen,
+                                      source->sync.alias_buf_img_gen);
    uint16_t prefix_last_kind[HK_SYNC_NUM_SQ] = {0};
    if (first && has_prefix && !last) {
       list_for_each_entry(const struct hk_cs, it, &source->control_streams,
@@ -3511,6 +3513,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   slice->sync.alias_buf_img_gen = source->sync.alias_buf_img_gen;
    slice->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    slice->sync.buf_barrier_skipped_gfx_img =
       source->sync.buf_barrier_skipped_gfx_img;

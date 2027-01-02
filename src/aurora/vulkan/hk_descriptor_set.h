@@ -239,6 +239,13 @@ struct hk_storage_backing {
  * copy-source reader is materializing deferred allocation-time zeroes. */
 #define HK_DESC_PENDING_ZERO_IN_PROGRESS UINT32_MAX
 
+/* Monotonic plane addresses for late image bindings. Zero terminates a
+ * short list. Losing detail never invalidates the coarser Bloom filter. */
+struct hk_sync_img_vas {
+   uint64_t va[16];
+   bool incomplete;
+};
+
 struct hk_descriptor_set {
    struct vk_object_base base;
 
@@ -250,8 +257,8 @@ struct hk_descriptor_set {
    void *mapped_ptr;
    uint64_t addr;
    /* Unique non-zero allocation ID assigned on allocation/recycle and cleared
-    * to 0 on destroy or UAB pool reset so submit-time UAB bloom resolution
-    * rejects recycled or invalidated sets. */
+    * to 0 on destroy or pool reset so submit-time deferred UAB resolution and
+    * caching reject recycled or invalidated sets. */
    uint64_t alloc_id;
    /* Packed [start, end) byte span (start | ((uint64_t)end << 32)) of
     * CPU-cached set bytes zeroed or initialized with immutable samplers at
@@ -285,6 +292,21 @@ struct hk_descriptor_set {
     * descriptor updates. */
    uint32_t update_seq;
 
+   /* Seqlock pair for concurrent non-dynamic UBO/SSBO descriptor writes and
+    * copies: writers increment buf_update_writers and buf_update_gen before
+    * writing mapped_ptr, and increment buf_update_gen then decrement
+    * buf_update_writers afterwards (all SEQ_CST). */
+   uint32_t buf_update_gen;
+   uint32_t buf_update_writers;
+   /* High-water byte offset written by non-dynamic buffer descriptor updates
+    * (only trusted when buf_written_end_valid is set at create time). */
+   uint32_t buf_written_end;
+   bool buf_written_end_valid;
+   /* Atomic monotonic flag: true if any non-dynamic buffer descriptor written
+    * or copied into this set used alias_fd, raw_addr_wrapper, a non-single-
+    * address (e.g. sparse) buffer, or a sparse_map_page descriptor. */
+   bool has_unsafe_buf;
+
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of
     * hk_sync_image_bloom(plane->addr)).
@@ -301,6 +323,7 @@ struct hk_descriptor_set {
    uint64_t vs_img_alias_state;
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
+   uint64_t cs_storage_img_alias_state;
    /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
     * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
     * render attachments). */
@@ -328,14 +351,29 @@ struct hk_descriptor_set {
    uint8_t border_sampler_flags;
    /* --- End of compact zero-on-recycle region --- */
 
-   /* Monotonic compute-visible image bloom and seqlock-style writer/generation
-    * counters for UPDATE_AFTER_BIND descriptor sets, read at submit time with
-    * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs.
+   /* Monotonic compute/vertex image blooms, plane-VA provenance lists, and
+    * seqlock-style writer/generation counters for UPDATE_AFTER_BIND descriptor
+    * sets, read at submit time with SEQ_CST bracketing.
     * Zeroed on recycle only when transitioning from or to a UAB set. */
    uint64_t uab_cs_img_bloom;
    uint64_t uab_cs_img_gen;
    uint32_t uab_cs_img_writers;
+   struct hk_sync_img_vas uab_cs_img_vas;
    bool uab_cs_img_unsafe;
+   /* Bracket publication of vertex image summaries for late bindings. */
+   uint32_t uab_vs_img_writers;
+   uint32_t uab_vs_img_gen;
+   struct hk_sync_img_vas uab_vs_img_vas;
+   /* Submit-time deferred tracking of storage images written to a compute-
+    * visible UAB descriptor set (layout->has_uab_cs_images). Bracketed by
+    * uab_cs_storage_img_writers (SEQ_CST) so queue submit can verify no
+    * concurrent host update is in flight and read a complete monotonic
+    * union of all storage images written to this set allocation. */
+   uint64_t uab_cs_storage_img_bloom;
+   uint32_t uab_cs_storage_img_writers;
+   uint32_t uab_cs_storage_img_gen;
+   struct hk_sync_img_vas uab_cs_storage_img_vas;
+   bool uab_cs_storage_img_unsafe;
 
    /* Only entries [0, gfx_att_img_count) are valid; no recycle zero needed. */
    const struct vk_image *gfx_att_imgs[8];
@@ -441,6 +479,7 @@ struct hk_push_descriptor_set {
    uint64_t vs_img_alias_state;
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
+   uint64_t cs_storage_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool gfx_img_alias_unsafe;

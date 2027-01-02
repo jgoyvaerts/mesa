@@ -139,6 +139,27 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
    dst->immutable_samplers_hash = src->immutable_samplers_hash;
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
+   dst->vs_img_bloom = src->vs_img_bloom;
+   dst->gfx_img_bloom = src->gfx_img_bloom;
+   dst->gfx_img_alias_bloom = src->gfx_img_alias_bloom;
+   dst->cs_img_bloom = src->cs_img_bloom;
+   dst->cs_storage_img_bloom = src->cs_storage_img_bloom;
+   dst->vs_img_alias_state = src->vs_img_alias_state;
+   dst->gfx_img_alias_state = src->gfx_img_alias_state;
+   dst->cs_img_alias_state = src->cs_img_alias_state;
+   dst->cs_storage_img_alias_state = src->cs_storage_img_alias_state;
+   dst->vs_img_unsafe = src->vs_img_unsafe;
+   dst->gfx_img_unsafe = src->gfx_img_unsafe;
+   dst->gfx_img_alias_unsafe = src->gfx_img_alias_unsafe;
+   dst->cs_img_unsafe = src->cs_img_unsafe;
+   dst->cs_storage_img_unsafe = src->cs_storage_img_unsafe;
+   dst->gfx_img_view_bloom = src->gfx_img_view_bloom;
+   memcpy(dst->gfx_att_imgs, src->gfx_att_imgs, sizeof(dst->gfx_att_imgs));
+   dst->gfx_att_img_count = src->gfx_att_img_count;
+   dst->gfx_img_view_unsafe = src->gfx_img_view_unsafe;
+   dst->has_alias_fd = src->has_alias_fd;
+   dst->has_sparse_residency_writable_buf =
+      src->has_sparse_residency_writable_buf;
    dst->has_minmax_sampler = src->has_minmax_sampler;
    dst->border_sampler_flags = src->border_sampler_flags;
    if (src->size > dst->dirty_size)
@@ -200,6 +221,7 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       save->push_desc0_offset = cmd->meta_push_saves.size;
       void *dst = util_dynarray_grow_bytes(&cmd->meta_push_saves, 1, bytes);
       if (dst != NULL) {
+         ((struct hk_push_descriptor_set *)dst)->dirty_size = 0;
          hk_copy_push_descriptor_set(dst, src);
          desc->push[0]->has_minmax_sampler = false;
          desc->push[0]->border_sampler_flags = 0;
@@ -287,7 +309,10 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->push_active &= ~BITFIELD_BIT(0);
       desc->buffer_active |= BITFIELD_BIT(0);
    } else if (save->desc0) {
-      if (desc->push[0])
+      if (save->has_push_desc0)
+         hk_copy_push_descriptor_set(desc->push[0],
+                                     hk_meta_saved_push_desc0(cmd, save));
+      else if (desc->push[0])
          hk_push_descriptor_set_reset_upload(desc->push[0]);
       desc->sets[0] = save->desc0;
       desc->set_update_seq[0] = save->desc0_update_seq;

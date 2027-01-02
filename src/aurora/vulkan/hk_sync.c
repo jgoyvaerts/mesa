@@ -17,6 +17,7 @@
 
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
@@ -1112,6 +1113,24 @@ static inline bool
 hk_sync_no_linear_image_alias(const struct hk_device *dev)
 {
    return dev && hk_cmd_no_linear_image_alias(dev);
+}
+
+/* At submit time every descriptor-set resource that a submitted command buffer
+ * can legally access already exists, so enabled UAB features do not imply a
+ * linear image alias while no linear shader image has ever been created (or,
+ * under host_alias.dynamic, while no live buffer overlap exists). Without
+ * dynamic host-alias patching, keep VK_EXT_descriptor_buffer conservative
+ * because a host-signaled VkEvent or wait-before-signal timeline semaphore can
+ * publish a vkGetDescriptorEXT() linear image after submit. */
+static inline bool
+hk_sync_submit_no_linear_image_alias(const struct hk_device *dev)
+{
+   if (!dev)
+      return false;
+   if (dev->host_alias.dynamic)
+      return p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0;
+   return p_atomic_read(&dev->had_linear_shader_image) == 0 &&
+          !dev->vk.enabled_extensions.EXT_descriptor_buffer;
 }
 
 static inline bool
@@ -2360,6 +2379,7 @@ hk_sync_att_excludes_descriptors(const struct hk_image *img,
        img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        img->vk.image_type == VK_IMAGE_TYPE_3D ||
        img->vk.external_handle_types != 0 ||
+       __atomic_load_n(&img->has_buf_va_alias, __ATOMIC_ACQUIRE) ||
        (aspect == HK_SYNC_ATT_COLOR && img->plane_count > 1) ||
        (img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
@@ -2911,7 +2931,10 @@ cdm_ro_img_dep_for_bloom(const struct hk_cmd_buffer *cmd,
 static inline uint64_t
 cdm_stream_eff_img_access_bloom(const struct hk_cs *cs)
 {
-   if (cs->sync.cdm_img_access_cmds != cs->stats.cmds)
+   if (cs->sync.cdm_img_access_cmds != cs->stats.cmds ||
+       cs->sync.cdm_access_uab_poisoned ||
+       cs->sync.cdm_access_uab_img_sets.count != 0 ||
+       cs->sync.cdm_access_uab_img_sets.overflowed)
       return UINT64_MAX;
    return cs->sync.cdm_img_access_bloom;
 }
@@ -3778,9 +3801,11 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    const bool mem_has_multi_dims =
       (mem->bound_image_dims & (mem->bound_image_dims - 1)) != 0;
    bool bumped = false;
+   bool buf_bumped = false;
    bool poison_all = false;
    bool cross_type = false;
    if (!eligible) {
+      buf_bumped = true;
       if (mem_has_multi_dims || img_dim != HK_IMG_DIM_2D)
          cross_type = true;
       if (!mem->image_va_binds_all_aliased) {
@@ -3836,6 +3861,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
             }
          }
       }
+      if (buf_overlaps)
+         buf_bumped = true;
       image->va_bind_lo = lo;
       image->va_bind_hi = hi;
       image->va_bind_mem = mem;
@@ -3856,6 +3883,10 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   }
+   if (buf_bumped) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->buf_img_va_alias_gen, 1, __ATOMIC_SEQ_CST);
    }
    if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
@@ -3881,6 +3912,7 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       buffer->va_bind_mem = NULL;
    }
 
+   const bool had_img_destroy = mem->had_image_destroy;
    bool bumped = false;
    bool buf_aliased = false;
    bool poison_all = false;
@@ -3940,6 +3972,10 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    } else if (buf_aliased || poison_buf_all) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
    }
+   if (bumped || buf_aliased || poison_buf_all || had_img_destroy) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->buf_img_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   }
    if (poison_all) {
       if ((mem->bound_image_dims & ~HK_IMG_DIM_2D) != 0)
          __atomic_store_n(&dev->had_cross_type_image_alias, 1,
@@ -3997,6 +4033,10 @@ hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
    } else if (buf_aliased || poison_buf_all) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
    }
+   if (buf_aliased || poison_buf_all || (poison_buf && bumped)) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->buf_img_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   }
    if (poison_all) {
       if ((mem->bound_image_dims & ~HK_IMG_DIM_2D) != 0)
          __atomic_store_n(&dev->had_cross_type_image_alias, 1,
@@ -4025,6 +4065,7 @@ hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image)
    simple_mtx_lock(&dev->image_va_binds_lock);
    const bool was_bound = image->va_bind_mem != NULL;
    if (was_bound) {
+      image->va_bind_mem->had_image_destroy = true;
       uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
                             &image->va_bind_node);
       image->va_bind_mem = NULL;
@@ -4060,8 +4101,27 @@ hk_sync_note_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->buf_img_va_alias_gen, 1, __ATOMIC_SEQ_CST);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
+void
+hk_sync_note_alias_att_bloom_ex(struct hk_cmd_buffer *cmd, uint64_t alias_gen,
+                                uint64_t buf_img_gen)
+{
+   if (!cmd)
+      return;
+   if (!cmd->sync.used_alias_att_bloom) {
+      cmd->sync.used_alias_att_bloom = true;
+      cmd->sync.alias_att_bloom_gen = alias_gen;
+      cmd->sync.alias_buf_img_gen = buf_img_gen;
+   } else {
+      if (alias_gen < cmd->sync.alias_att_bloom_gen)
+         cmd->sync.alias_att_bloom_gen = alias_gen;
+      if (buf_img_gen < cmd->sync.alias_buf_img_gen)
+         cmd->sync.alias_buf_img_gen = buf_img_gen;
+   }
 }
 
 void
@@ -4069,12 +4129,10 @@ hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd, uint64_t alias_gen)
 {
    if (!cmd)
       return;
-   if (!cmd->sync.used_alias_att_bloom) {
-      cmd->sync.used_alias_att_bloom = true;
-      cmd->sync.alias_att_bloom_gen = alias_gen;
-   } else if (alias_gen < cmd->sync.alias_att_bloom_gen) {
-      cmd->sync.alias_att_bloom_gen = alias_gen;
-   }
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint64_t buf_img_gen =
+      dev ? __atomic_load_n(&dev->buf_img_va_alias_gen, __ATOMIC_SEQ_CST) : 0;
+   hk_sync_note_alias_att_bloom_ex(cmd, alias_gen, buf_img_gen);
 }
 
 static uint64_t
@@ -4101,6 +4159,7 @@ hk_image_att_bloom_impl(struct hk_cmd_buffer *cmd, const struct vk_image *image)
    const bool is_alias = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    const bool track_alias_gen = is_alias || hk_img->va_bind_tracked;
    uint64_t alias_gen = 0;
+   uint64_t buf_img_gen = 0;
    if (is_alias && !hk_img->va_bind_tracked)
       return UINT64_MAX;
    if (track_alias_gen && cmd) {
@@ -4108,6 +4167,8 @@ hk_image_att_bloom_impl(struct hk_cmd_buffer *cmd, const struct vk_image *image)
       if (!dev)
          return UINT64_MAX;
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+      buf_img_gen =
+         __atomic_load_n(&dev->buf_img_va_alias_gen, __ATOMIC_SEQ_CST);
    }
 
    if (__atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) != 0)
@@ -4121,7 +4182,7 @@ hk_image_att_bloom_impl(struct hk_cmd_buffer *cmd, const struct vk_image *image)
    }
 
    if (track_alias_gen && cmd)
-      hk_sync_note_alias_att_bloom(cmd, alias_gen);
+      hk_sync_note_alias_att_bloom_ex(cmd, alias_gen, buf_img_gen);
 
    return bloom;
 }
@@ -9353,10 +9414,41 @@ hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    hk_sync_stream_wait(into, dep);
 }
 
-bool
-hk_sync_resolve_cs_access_img_bloom(uint64_t base_bloom,
-                                    const struct hk_sync_uab_set_list *uab_sets,
-                                    uint64_t *bloom_out)
+/* Collect only the addresses in colliding buckets. Verify the set's
+ * entire Bloom inside the writer/generation check. A matching hash alone
+ * is insufficient: overflow or a descriptor copy poisons the address list. */
+static bool
+collect_img_vas(struct hk_sync_img_vas *dst, const struct hk_sync_img_vas *src,
+                uint64_t bloom, uint64_t hits)
+{
+   if (!(bloom & hits))
+      return true;
+   if (__atomic_load_n(&src->incomplete, __ATOMIC_ACQUIRE))
+      return false;
+   uint64_t seen = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(src->va); ++i) {
+      uint64_t va = __atomic_load_n(&src->va[i], __ATOMIC_RELAXED);
+      if (!va)
+         break;
+      uint64_t bit = hk_sync_image_bloom(va);
+      seen |= bit;
+      if (!(bit & hits))
+         continue;
+      unsigned j = 0;
+      while (j < ARRAY_SIZE(dst->va) && dst->va[j] && dst->va[j] != va)
+         ++j;
+      if (j == ARRAY_SIZE(dst->va))
+         return false;
+      dst->va[j] = va;
+   }
+   return seen == bloom;
+}
+
+static bool
+resolve_cs_access_images_ex(uint64_t base_bloom,
+                            const struct hk_sync_uab_set_list *uab_sets,
+                            bool allow_empty, uint64_t *bloom_out,
+                            struct hk_sync_img_vas *vas, uint64_t hits)
 {
    if (!bloom_out || base_bloom == UINT64_MAX)
       return false;
@@ -9384,13 +9476,18 @@ hk_sync_resolve_cs_access_img_bloom(uint64_t base_bloom,
          __atomic_load_n(&set->alloc_id, __ATOMIC_SEQ_CST);
       if (w1 != 0 || alloc1 != expected_alloc_id)
          return false;
-      if (!set->layout || set->layout->has_uab_cs_img_update_unused)
+      if (!set->layout || !set->layout->has_uab_cs_images ||
+          set->layout->has_uab_cs_img_update_unused)
          return false;
       if (__atomic_load_n(&set->has_alias_fd, __ATOMIC_SEQ_CST) ||
           __atomic_load_n(&set->uab_cs_img_unsafe, __ATOMIC_SEQ_CST))
          return false;
       const uint64_t set_bloom =
          __atomic_load_n(&set->uab_cs_img_bloom, __ATOMIC_SEQ_CST);
+      if (!allow_empty && !set_bloom)
+         return false;
+      if (vas && !collect_img_vas(vas, &set->uab_cs_img_vas, set_bloom, hits))
+         return false;
       const uint64_t alloc2 =
          __atomic_load_n(&set->alloc_id, __ATOMIC_SEQ_CST);
       const uint32_t w2 =
@@ -9404,9 +9501,60 @@ hk_sync_resolve_cs_access_img_bloom(uint64_t base_bloom,
       if (resolved == UINT64_MAX)
          return false;
    }
+   if (!allow_empty && resolved == 0)
+      return false;
 
    *bloom_out = resolved;
    return true;
+}
+
+bool
+hk_sync_resolve_cs_access_img_bloom(uint64_t base_bloom,
+                                    const struct hk_sync_uab_set_list *uab_sets,
+                                    uint64_t *bloom_out)
+{
+   return resolve_cs_access_images_ex(base_bloom, uab_sets, true, bloom_out,
+                                      NULL, 0);
+}
+
+bool
+hk_sync_cdm_uab_access_disjoint_from_plane_vas(
+   const struct hk_cs *cs, const uint64_t *plane_vas, uint8_t plane_va_count,
+   uint64_t plane_bloom, uint64_t resolved_access_bloom)
+{
+   if (!cs || !plane_vas || !plane_va_count || !plane_bloom ||
+       plane_bloom == UINT64_MAX || cs->sync.cdm_access_uab_poisoned ||
+       cs->sync.cdm_access_uab_img_sets.overflowed ||
+       !cs->sync.cdm_access_uab_img_sets.count)
+      return false;
+   const uint64_t base_bloom =
+      cs->sync.cdm_img_access_bloom != UINT64_MAX
+         ? (cs->sync.cdm_img_access_bloom | cs->sync.cdm_access_uab_base_bloom)
+         : cs->sync.cdm_access_uab_base_bloom;
+   const uint64_t hits = plane_bloom & resolved_access_bloom;
+   if (!hits || base_bloom == UINT64_MAX || (hits & base_bloom))
+      return false;
+
+   struct hk_sync_img_vas acc_vas = {0};
+   uint64_t resolved = 0;
+   if (!resolve_cs_access_images_ex(base_bloom,
+                                    &cs->sync.cdm_access_uab_img_sets, true,
+                                    &resolved, &acc_vas, hits) ||
+       resolved != resolved_access_bloom)
+      return false;
+
+   uint64_t seen_bloom = 0;
+   for (uint8_t j = 0; j < plane_va_count; ++j) {
+      const uint64_t va = plane_vas[j];
+      if (!va)
+         return false;
+      seen_bloom |= hk_sync_image_bloom(va);
+      for (unsigned k = 0; k < ARRAY_SIZE(acc_vas.va) && acc_vas.va[k]; ++k) {
+         if (acc_vas.va[k] == va)
+            return false;
+      }
+   }
+   return (hits & ~seen_bloom) == 0;
 }
 
 void
@@ -13669,7 +13817,7 @@ hk_sync_resolve_submit_ex(struct hk_queue *queue,
          cmd->sync.used_alias_att_bloom &&
          (!cmd_dev || cmd->sync.alias_att_bloom_gen != cur_alias_gen);
       ss.cur_alias_gen = cur_alias_gen;
-      ss.linear_alias = !hk_sync_no_linear_image_alias(cmd_dev);
+      ss.linear_alias = !hk_sync_submit_no_linear_image_alias(cmd_dev);
       ss.type_alias = !hk_sync_no_cross_type_image_alias(cmd_dev);
       ss.compat_3d = !cmd_dev ||
                      p_atomic_read(&cmd_dev->live_3d_image_2d_view_compat);
@@ -15032,6 +15180,7 @@ hk_sync_build_lead_ts_detached_cb(
    wrapper->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    wrapper->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    wrapper->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   wrapper->sync.alias_buf_img_gen = source->sync.alias_buf_img_gen;
    wrapper->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    wrapper->sync.heap_pass = source->sync.heap_pass;
    wrapper->sync.buf_barrier_skipped_gfx_img =

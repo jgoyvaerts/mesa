@@ -388,6 +388,8 @@ struct hk_dead_clear_plane {
    uint64_t lo, hi;
    uint64_t meta_lo, meta_hi;
    uint64_t att_bloom;
+   uint64_t plane_vas[3];
+   uint8_t plane_va_count;
    struct hk_device_memory *mem;
    bool compressed;
    /* Cleared in VK_IMAGE_LAYOUT_GENERAL rather than an attachment-only layout.

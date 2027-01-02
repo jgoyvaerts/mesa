@@ -166,3 +166,96 @@ TEST(FunnelShift, RejectMismatchedAddOrShifts)
       ralloc_free(b.shader);
    }
 }
+
+static nir_def *
+high_field(nir_builder *b, nir_def *x, unsigned shift, bool extract)
+{
+   if (!extract)
+      return nir_ushr(b, x, nir_imm_int(b, shift));
+   return shift == 16 ? nir_extract_u16(b, x, nir_imm_int(b, 1))
+                      : nir_extract_u8(b, x, nir_imm_int(b, 3));
+}
+
+/* A constant above the shifted value is the high word of a funnel shift. */
+TEST(FunnelShift, ConstantHighWord)
+{
+   for (unsigned shift = 1; shift < 32; ++shift) {
+      for (bool extract : {false, true}) {
+         if (extract && shift != 16 && shift != 24)
+            continue;
+         for (uint32_t fill : {1u, 0x7fu, 0x2aaaaaaau, ~0u}) {
+            const uint32_t k = fill << (32 - shift);
+            SCOPED_TRACE(shift);
+            SCOPED_TRACE(k);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "constant high bits");
+            nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+            nir_def *keep = nir_mov(
+               &b, nir_ior(&b, high_field(&b, x, shift, extract),
+                           nir_imm_int(&b, k)));
+            ASSERT_TRUE(agx_nir_fuse_algebraic_late(b.shader));
+            nir_validate_shader(b.shader, "constant high bits");
+            nir_scalar out =
+               nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+            ASSERT_EQ(nir_scalar_alu_op(out), nir_op_extr_agx);
+            uint32_t word = 0x98762341;
+            for (unsigned i = 0; i < 64; ++i) {
+               word ^= word << 13; word ^= word >> 17; word ^= word << 5;
+               EXPECT_EQ(evaluate_swap(out, x, word), (word >> shift) | k);
+            }
+            for (uint32_t edge : {0u, 1u, 0x80000000u, 0x7fffffffu, ~0u})
+               EXPECT_EQ(evaluate_swap(out, x, edge), (edge >> shift) | k);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+TEST(FunnelShift, RejectOverlappingConstantOrWrappedShift)
+{
+   const struct {
+      unsigned shift;
+      bool extract;
+      uint32_t k;
+   } cases[] = {
+      {9, false, 0x3fc00000}, /* One bit below the vacated field */
+      {9, false, 0x3f800001},
+      {1, false, 0xc0000000},
+      {31, false, 0x80000001},
+      {16, true, 0xffff8000},
+      {24, true, 0xffffff80},
+      {0, false, 0x3f800000}, /* Shift counts wrap in NIR */
+      {32, false, 0x3f800000},
+      {41, false, 0x3f800000},
+   };
+
+   for (auto c : cases) {
+      SCOPED_TRACE(c.shift);
+      SCOPED_TRACE(c.k);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "overlapping constant");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_mov(&b, nir_ior(&b, high_field(&b, x, c.shift, c.extract),
+                          nir_imm_int(&b, c.k)));
+      EXPECT_FALSE(agx_nir_fuse_algebraic_late(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* The shift stays when something else reads it, and every component of a
+    * vector has to qualify. */
+   for (bool vector : {false, true}) {
+      SCOPED_TRACE(vector);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shared shift or vector");
+      nir_def *x = agx_test_load_preamble(&b, vector ? 2 : 1, 32, 0);
+      nir_def *shift = nir_ushr_imm(&b, x, 9);
+      if (!vector)
+         nir_store_agx(&b, shift, nir_imm_int64(&b, 0x1000),
+                       nir_imm_int(&b, 0));
+      nir_mov(&b, nir_ior(&b, shift,
+                          vector ? nir_imm_ivec2(&b, 0x3f800000, 0x3fc00000)
+                                 : nir_imm_int(&b, 0x3f800000)));
+      EXPECT_FALSE(agx_nir_fuse_algebraic_late(b.shader));
+      ralloc_free(b.shader);
+   }
+}

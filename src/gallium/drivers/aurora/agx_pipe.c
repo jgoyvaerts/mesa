@@ -4996,12 +4996,17 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                    int clear_value_size)
 {
    assert(clear_value_size > 0);
+   if (size == 0)
+      return;
    struct agx_context *ctx = agx_context(pipe);
+   struct agx_resource *rsrc = agx_resource(resource);
    agx_finish_late_resolve(ctx);
-   if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size)) {
+   if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size) &&
+       rsrc->bo && rsrc->bo->va) {
       union pipe_color_union color;
-      bool aligned_16 = util_is_aligned(offset, 16) && util_is_aligned(size, 16);
-      bool aligned_4 = util_is_aligned(offset, 4) && util_is_aligned(size, 4);
+      const uint64_t dst_addr = agx_map_gpu(rsrc) + offset;
+      bool aligned_16 = util_is_aligned(dst_addr, 16) && util_is_aligned(size, 16);
+      bool aligned_4 = util_is_aligned(dst_addr, 4) && util_is_aligned(size, 4);
 
       /* Splat out to 128-bit */
       uint8_t *bytes = (uint8_t *)color.ui;
@@ -5016,23 +5021,21 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_writes_range(batch, agx_resource(resource), offset, size);
+         agx_batch_writes_range(batch, rsrc, offset, size);
          const uint32_t count_uint4 = size / 16;
          libagx_fill_uint4(batch,
                            agx_2d(agx_fill_uint4_threads_x(count_uint4), 1),
-                           AGX_BARRIER_ALL,
-                           agx_map_gpu(agx_resource(resource)) + offset, 16,
-                           count_uint4, color.ui[0], color.ui[1], color.ui[2],
-                           color.ui[3]);
+                           AGX_BARRIER_ALL, dst_addr, 16, count_uint4,
+                           color.ui[0], color.ui[1], color.ui[2], color.ui[3]);
          return;
       } else if (aligned_4 && clear_value_size <= 4 &&
                  agx_precomp_launchable(ctx, LIBAGX_FILL)) {
          struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_writes_range(batch, agx_resource(resource), offset, size);
-         libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
-                     agx_map_gpu(agx_resource(resource)) + offset, color.ui[0]);
+         agx_batch_writes_range(batch, rsrc, offset, size);
+         libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL, dst_addr,
+                     color.ui[0]);
          return;
       }
    }

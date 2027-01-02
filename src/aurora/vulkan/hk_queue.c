@@ -2948,7 +2948,10 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                            }
                            if (!uab_bloom_ok || !p->att_bloom ||
                                p->att_bloom == UINT64_MAX ||
-                               (uab_acc_bloom & p->att_bloom) != 0) {
+                               ((uab_acc_bloom & p->att_bloom) != 0 &&
+                                !hk_sync_cdm_uab_access_disjoint_from_plane_vas(
+                                   cs, p->plane_vas, p->plane_va_count,
+                                   p->att_bloom, uab_acc_bloom))) {
                               hit = true;
                               break;
                            }

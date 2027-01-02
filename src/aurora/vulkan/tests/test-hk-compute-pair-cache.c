@@ -65,6 +65,8 @@ check_layout_equal(const struct hk_descriptor_set_layout *a,
    assert(a->has_uab_vs_images == b->has_uab_vs_images);
    assert(a->has_uab_gfx_images == b->has_uab_gfx_images);
    assert(a->has_uab_cs_images == b->has_uab_cs_images);
+   assert(a->has_uab_cs_storage_update_unused ==
+          b->has_uab_cs_storage_update_unused);
    assert(a->uab_sampler_classified == b->uab_sampler_classified);
    assert(a->has_uab_minmax_samplers == b->has_uab_minmax_samplers);
    assert(a->has_uab_border_samplers == b->has_uab_border_samplers);
@@ -300,6 +302,76 @@ check_chip(enum agx_chip chip)
    for (unsigned i = 0; i < ARRAY_SIZE(layouts); ++i) {
       struct hk_descriptor_set_layout *copy = round_trip_layout(dev, layouts[i]);
       vk_descriptor_set_layout_unref(&dev->vk, &copy->vk);
+   }
+
+   /* Per-binding UAB flags and UPDATE_UNUSED_WHILE_PENDING round-trip cleanly
+    * (VUID-03047: pool flag alone must NOT mark non-UAB image bindings UAB). */
+   {
+      const VkDescriptorSetLayoutBinding uab_bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+          NULL},
+      };
+      const VkDescriptorBindingFlags pool_only_flags[] = {0, 0};
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo pool_only_binfo = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(pool_only_flags),
+         .pBindingFlags = pool_only_flags,
+      };
+      const VkDescriptorSetLayoutCreateInfo pool_only_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &pool_only_binfo,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         .bindingCount = ARRAY_SIZE(uab_bindings),
+         .pBindings = uab_bindings,
+      };
+      VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev),
+                                          &pool_only_ci, NULL,
+                                          &handle) == VK_SUCCESS);
+      struct hk_descriptor_set_layout *pool_only =
+         hk_descriptor_set_layout_from_handle(handle);
+      assert(pool_only->has_update_after_bind);
+      assert(!pool_only->has_uab_vs_images);
+      assert(!pool_only->has_uab_gfx_images);
+      assert(!pool_only->has_uab_cs_images);
+      assert(!pool_only->has_uab_cs_storage_update_unused);
+      struct hk_descriptor_set_layout *pool_only_copy =
+         round_trip_layout(dev, pool_only);
+      vk_descriptor_set_layout_unref(&dev->vk, &pool_only_copy->vk);
+      vk_descriptor_set_layout_unref(&dev->vk, &pool_only->vk);
+
+      const VkDescriptorBindingFlags per_binding_flags[] = {
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo per_binfo = {
+         .sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(per_binding_flags),
+         .pBindingFlags = per_binding_flags,
+      };
+      const VkDescriptorSetLayoutCreateInfo per_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &per_binfo,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         .bindingCount = ARRAY_SIZE(uab_bindings),
+         .pBindings = uab_bindings,
+      };
+      assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &per_ci,
+                                          NULL, &handle) == VK_SUCCESS);
+      struct hk_descriptor_set_layout *per =
+         hk_descriptor_set_layout_from_handle(handle);
+      assert(per->has_update_after_bind);
+      assert(per->has_uab_vs_images);
+      assert(per->has_uab_gfx_images);
+      assert(per->has_uab_cs_images);
+      assert(per->has_uab_cs_storage_update_unused);
+      struct hk_descriptor_set_layout *per_copy = round_trip_layout(dev, per);
+      vk_descriptor_set_layout_unref(&dev->vk, &per_copy->vk);
+      vk_descriptor_set_layout_unref(&dev->vk, &per->vk);
    }
 
    /* A layout with an immutable sampler. */

@@ -98,6 +98,11 @@ struct hk_descriptor_set_layout {
     * elements concurrently while a submission referencing the set executes). */
    bool has_uab_cs_img_update_unused;
 
+   /* Precomputed at layout creation: true if any compute-visible storage image,
+    * storage texel buffer, or mutable binding carries
+    * VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT. */
+   bool has_uab_cs_storage_update_unused;
+
    /* Precomputed at layout creation/deserialization: whether any binding that
     * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING can change a
     * sampler's MIN/MAX reduction mode or border-emulation requirement after
