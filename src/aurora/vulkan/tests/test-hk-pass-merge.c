@@ -86,6 +86,18 @@ main(void)
       b.depth = (struct hk_pass_merge_att_desc){0};
       a.multiple_areas = true;
       CHECK(!ACCEPTS());
+      a.whole_attachments = a.owned_full_clear = false;
+      CHECK(!ACCEPTS());
+      a.multiple_areas = false;
+      CHECK(ACCEPTS());
+      b.area.extent.height = 129;
+      CHECK(!ACCEPTS());
+      b.area.extent.height = 19;
+      b.area.offset.x = 1;
+      CHECK(!ACCEPTS());
+      b.area.offset.x = 0;
+      a.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      CHECK(!ACCEPTS());
 #undef ACCEPTS
    }
 

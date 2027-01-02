@@ -925,18 +925,19 @@ hk_pass_merge_preserves_areas(enum agx_chip chip,
 {
    const struct hk_pass_merge_att_desc *a = &prev->color[0];
    const struct hk_pass_merge_att_desc *b = &next->color[0];
-   /* Only a still-owned clear can cover tiles outside the next draw.
-    * Never extend this exception to a third instance or a partial clear. */
-   if (prev->owned_full_clear) {
-      if (prev->multiple_areas || !prev->whole_attachments ||
-          a->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+   /* A full clear must still own its background. A partial clear has
+    * already drawn its rectangle over loaded tiles. In either case allow
+    * only one contained continuation and preserve the first extent. */
+   if (a->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      if (prev->multiple_areas ||
+          prev->owned_full_clear != prev->whole_attachments ||
           prev->area.offset.x || prev->area.offset.y ||
           next->area.offset.x || next->area.offset.y ||
           !next->area.extent.width || !next->area.extent.height ||
           next->area.extent.width > prev->area.extent.width ||
           next->area.extent.height > prev->area.extent.height)
          return false;
-   } else if (prev->whole_attachments ||
+   } else if (prev->owned_full_clear || prev->whole_attachments ||
               a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
               (!prev->area.offset.x && !prev->area.offset.y) ||
               (!next->area.offset.x && !next->area.offset.y)) {

@@ -809,8 +809,12 @@ main(void)
       make_dyn_pipeline_ex(layout_empty, vs_mod, fs2_mod, 1, false, 0, true);
    /* A retained full clear can supply the untouched pixels after the draw.
     * An offset draw or another image must still start a new stream. */
-   for (unsigned which = 0; agx_chip_native_agx3(hk_dev->dev.chip) && which < 4;
+   for (unsigned which = 0; agx_chip_native_agx3(hk_dev->dev.chip) && which < 7;
         ++which) {
+      const bool partial = which >= 4;
+      const bool combine = which == 0 || which == 3 || which == 4 || which == 5;
+      const bool split = which == 3 || which == 5;
+      const unsigned size = partial ? 43 : 64;
       VkCommandBuffer cb = alloc_and_begin(pool);
       VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
       const VkRenderingAttachmentInfo color = {
@@ -823,7 +827,7 @@ main(void)
       };
       const VkRenderingInfo ri = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-         .renderArea = {{0, 0}, {64, 64}},
+         .renderArea = {{0, 0}, {size, size}},
          .layerCount = 1,
          .colorAttachmentCount = 1,
          .pColorAttachments = &color,
@@ -831,31 +835,34 @@ main(void)
       PROC(CmdBeginRendering)(cb, &ri);
       PROC(CmdEndRendering)(cb);
       emit_att_barrier(cb);
-      const VkRect2D box = {{which == 1, 0}, {19, 27}};
+      const VkRect2D box = {{which == 1, 0}, {19, which == 6 ? 44 : 27}};
       begin_atlas_pass(cb, atlas, iv_c[which == 2], box);
       struct hk_cs *first = cmd->current_cs.gfx;
-      if (which == 0 || which == 3) {
+      if (combine) {
          CHECK(first && first->multiple_render_areas);
-         CHECK(first->cr.process_empty_tiles && !first->cr.whole_attachments);
-         CHECK(first->area_x1 == 64 && first->area_y1 == 64);
+         CHECK(first->cr.process_empty_tiles == !partial && !first->cr.whole_attachments);
+         CHECK(first->area_x1 == size && first->area_y1 == size);
          CHECK(!memcmp(&cmd->state.gfx.render.area, &box, sizeof(box)));
          CHECK(!cmd->state.deferred_clear_count);
       } else {
          CHECK(first && !first->multiple_render_areas);
       }
       PROC(CmdDraw)(cb, 3, 1, 0, 0);
-      if (which == 3) {
+      if (split) {
          CHECK(util_dynarray_resize_bytes_zero(&first->scissor, UINT16_MAX,
                                                AGX_SCISSOR_LENGTH));
          PROC(CmdSetScissor)(cb, 0, 1, &(VkRect2D){{1, 1}, {15, 16}});
          PROC(CmdDraw)(cb, 3, 1, 0, 0);
          CHECK(cmd->current_cs.gfx != first);
+         CHECK(cmd->current_cs.gfx->area_x1 == 19);
+         CHECK(cmd->current_cs.gfx->area_y1 == 27);
+         CHECK(!cmd->current_cs.gfx->cr.process_empty_tiles);
       }
       PROC(CmdEndRendering)(cb);
       CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
-      if (which == 0 || which == 3) {
-         CHECK(count_vdm_streams(cmd, NULL) == (which == 3 ? 2 : 1));
-         CHECK(first->cr.process_empty_tiles);
+      if (combine) {
+         CHECK(count_vdm_streams(cmd, NULL) == (split ? 2 : 1));
+         CHECK(first->cr.process_empty_tiles == !partial);
          CHECK(!cmd->render_pack.head && !cmd->render_pack.tail);
       }
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);
