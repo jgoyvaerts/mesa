@@ -322,6 +322,10 @@ struct hk_device {
     * descriptor sets even when pool recycling reuses the struct address. */
    uint64_t next_desc_set_alloc_id;
 
+   /* Monotonic non-zero layout ID counter for hk_descriptor_set_layout::layout_id
+    * so full-coverage update templates match their exact layout without ABA. */
+   uint64_t next_desc_set_layout_id;
+
    /* Monotonic atomic counters and active-writer counts tracking updates,
     * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
     * Snapshotted when reading UAB descriptors at draw record time and

@@ -563,6 +563,14 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
    layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
+   uint64_t layout_id =
+      __atomic_add_fetch(&dev->next_desc_set_layout_id, 1, __ATOMIC_RELAXED);
+   if (unlikely(layout_id == 0))
+      layout_id =
+         __atomic_add_fetch(&dev->next_desc_set_layout_id, 1, __ATOMIC_RELAXED);
+   layout->layout_id = layout_id;
+   layout->pad_holes_complete = true;
+
    layout->binding_count = num_bindings;
    layout->descriptor_generation =
       agx_chip_descriptor_generation(pdev->dev.chip);
@@ -677,8 +685,15 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
       layout->binding[b].array_size = binding->descriptorCount;
 
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+         layout->has_mutable_binding = true;
+      if (layout->binding[b].flags &
+          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+         layout->has_variable_binding = true;
+
       if (!pCreateInfo->flags &&
           binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          (binding->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) &&
           !layout->binding[b].flags && binding->descriptorCount == 1)
          layout->has_compute_storage_backing = true;
 
@@ -763,6 +778,17 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          }
+         if (aligned_size > buffer_size) {
+            if (layout->pad_hole_count < HK_LAYOUT_MAX_PAD_HOLES) {
+               layout->pad_holes[layout->pad_hole_count++] =
+                  (struct hk_layout_pad_hole){
+                     .offset = (uint32_t)buffer_size,
+                     .size = (uint32_t)(aligned_size - buffer_size),
+                  };
+            } else {
+               layout->pad_holes_complete = false;
+            }
+         }
          buffer_size = aligned_size;
          layout->binding[b].offset = buffer_size;
          layout->binding[b].stride = stride;
@@ -809,6 +835,24 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+
+   if (!layout->has_variable_binding && buffer_size > 0) {
+      const uint64_t aligned_set_size =
+         align64(buffer_size, HK_MIN_UBO_ALIGNMENT);
+      if (aligned_set_size > UINT32_MAX) {
+         layout->pad_holes_complete = false;
+      } else if (aligned_set_size > buffer_size) {
+         if (layout->pad_hole_count < HK_LAYOUT_MAX_PAD_HOLES) {
+            layout->pad_holes[layout->pad_hole_count++] =
+               (struct hk_layout_pad_hole){
+                  .offset = (uint32_t)buffer_size,
+                  .size = (uint32_t)(aligned_set_size - buffer_size),
+               };
+         } else {
+            layout->pad_holes_complete = false;
+         }
+      }
+   }
 
    if (unlikely(layout->has_minmax_immutable_sampler) &&
        (pCreateInfo->flags &
@@ -1281,6 +1325,7 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
 
       if (!info.flags &&
           binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          (binding->stage_flags & VK_SHADER_STAGE_COMPUTE_BIT) &&
           !binding->flags && binding->array_size == 1)
          layout->has_compute_storage_backing = true;
    }

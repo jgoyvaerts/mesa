@@ -500,7 +500,7 @@ static inline bool
 hk_cover_range_fast_skip(const struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause)
 {
-   if (p_atomic_read(&mem->cover_gpu_written))
+   if (p_atomic_read_relaxed(&mem->cover_gpu_written))
       return true;
    if (unlikely(cause == HK_COVER_WRITE_USAGE ||
                 cause == HK_COVER_WRITE_IMAGE || mem->cover_notes ||

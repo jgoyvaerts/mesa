@@ -84,6 +84,11 @@ struct vk_descriptor_update_template {
     */
    uint32_t ref_cnt;
 
+   /** Optional driver-private layout ID (non-zero when this template
+    * provably overwrites every non-padding byte of that descriptor set
+    * layout). Always 0 when unset or created by common code alone. */
+   uint64_t driver_full_cover_layout_id;
+
    /** Entries of the template */
    struct vk_descriptor_template_entry entries[0];
 };
