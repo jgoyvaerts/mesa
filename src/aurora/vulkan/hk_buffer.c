@@ -1101,6 +1101,43 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
    return reject;
 }
 
+static void
+hk_unbind_buffer_memory_on_error(struct hk_device *dev,
+                                 struct hk_buffer *buffer, bool unbind_rw,
+                                 bool unbind_ro)
+{
+   if (buffer->va) {
+      const size_t size = align64(buffer->vk.size, AIL_PAGESIZE);
+      if (unbind_ro) {
+         agx_bo_bind(&dev->dev, NULL,
+                     buffer->vk.device_address + dev->dev.sparse_ro_offset,
+                     size, 0, DRM_ASAHI_BIND_UNBIND);
+      }
+      if (unbind_rw) {
+         agx_bo_bind(&dev->dev, NULL, buffer->vk.device_address, size, 0,
+                     DRM_ASAHI_BIND_UNBIND);
+      }
+   } else {
+      buffer->vk.device_address = 0;
+      buffer->bound_mem = NULL;
+      buffer->bound_offset = 0;
+      buffer->gpu_cached = false;
+      buffer->storage_backing_handle = 0;
+      buffer->storage_backing_offset = 0;
+      buffer->qcopy_dst_mem = NULL;
+      buffer->odd_u16_tail_zero = false;
+   }
+
+   buffer->alias_fd = false;
+   buffer->alias_fd_mem = NULL;
+   buffer->qcopy_dst_mem_safe = false;
+   if (unlikely(buffer->cover_reject))
+      hk_frame_anatomy_forget_buffer(dev, buffer);
+   hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
+   hk_sync_note_buffer_destroy(dev, buffer);
+   hk_device_memory_note_buffer_destroy(dev, buffer);
+}
+
 static VkResult
 hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
 {
@@ -1227,8 +1264,10 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
                             size, info->memoryOffset,
                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
                                cache_flags);
-      if (ret)
+      if (ret) {
+         hk_unbind_buffer_memory_on_error(dev, buffer, false, false);
          return VK_ERROR_UNKNOWN;
+      }
 
       /* Upper mapping: read-only */
       ret =
@@ -1236,8 +1275,10 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
                      buffer->vk.device_address + dev->dev.sparse_ro_offset,
                      size, info->memoryOffset,
                      DRM_ASAHI_BIND_READ | cache_flags);
-      if (ret)
+      if (ret) {
+         hk_unbind_buffer_memory_on_error(dev, buffer, true, false);
          return VK_ERROR_UNKNOWN;
+      }
    } else {
       assert(buffer->vk.device_address == 0);
       buffer->bound_mem = mem;
@@ -1309,7 +1350,7 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
    if (dev->g17p_native_as &&
        (buffer->vk.usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
        !hk_gen1_publish_buffer_as_addresses(dev, &buffer->vk)) {
-      hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
+      hk_unbind_buffer_memory_on_error(dev, buffer, true, true);
       /* No address space below an acceleration structure in this buffer
        * for its traversal base. */
       return vk_errorf(
