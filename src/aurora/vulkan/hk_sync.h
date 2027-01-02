@@ -1939,6 +1939,7 @@ struct hk_sync_state {
     * UINT64_MAX. */
    bool used_alias_att_bloom;
    uint64_t alias_att_bloom_gen;
+   uint64_t alias_buf_img_gen;
 
    /* True when a VkBufferMemoryBarrier2 in this command buffer omitted
     * HK_SYNC_GFX_IMG because no linear image aliased a VkBuffer at record
@@ -2431,6 +2432,9 @@ uint64_t hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd,
                                 const struct vk_image *image);
 void hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd,
                                   uint64_t alias_gen);
+void hk_sync_note_alias_att_bloom_ex(struct hk_cmd_buffer *cmd,
+                                     uint64_t alias_gen,
+                                     uint64_t buf_img_gen);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                                    const VkDependencyInfo *info,
                                    bool image_class);
@@ -2585,6 +2589,9 @@ hk_sync_uab_set_list_merge(struct hk_sync_uab_set_list *dst,
 bool hk_sync_resolve_cs_access_img_bloom(
    uint64_t base_bloom, const struct hk_sync_uab_set_list *uab_sets,
    uint64_t *bloom_out);
+bool hk_sync_cdm_uab_access_disjoint_from_plane_vas(
+   const struct hk_cs *cs, const uint64_t *plane_vas, uint8_t plane_va_count,
+   uint64_t plane_bloom, uint64_t resolved_access_bloom);
 
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);

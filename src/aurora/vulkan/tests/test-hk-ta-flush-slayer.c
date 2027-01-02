@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "agx_chip.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
@@ -360,6 +361,7 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    VkDevice vk_dev = hk_device_to_handle(&f.dev);
 
    f.dev.image_va_alias_gen = 7;
+   f.dev.host_alias.dynamic = true;
 
    struct hk_image img_a, img_b, img_untracked, img_aliased;
    init_opt_image(&f.dev, &img_a, 0x30000000ULL, VK_IMAGE_CREATE_ALIAS_BIT,
@@ -507,6 +509,344 @@ test_fix1b_3a_tracked_alias_descriptors_and_sync(void)
    hk_UpdateDescriptorSets(vk_dev, 1, &w_bad, 0, NULL);
    assert(set_bad.gfx_img_alias_unsafe);
    assert(set_bad.cs_img_unsafe);
+
+   /* Negative: without dynamic host-alias tracking, ALIAS_BIT compute image
+    * descriptors must fail closed even on tracked non-aliasing images. */
+   struct hk_descriptor_set set_no_dyn;
+   memset(&set_no_dyn, 0, sizeof(set_no_dyn));
+   vk_object_base_init(&f.dev.vk, &set_no_dyn.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set_no_dyn.layout = layout;
+   set_no_dyn.mapped_ptr = set_buf_bad;
+   set_no_dyn.size = sizeof(set_buf_bad);
+   f.dev.host_alias.dynamic = false;
+   const VkWriteDescriptorSet writes_no_dyn[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set_no_dyn),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_b,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set_no_dyn),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &info_a_stor,
+      },
+   };
+   hk_UpdateDescriptorSets(vk_dev, ARRAY_SIZE(writes_no_dyn), writes_no_dyn, 0,
+                           NULL);
+   assert(set_no_dyn.cs_img_unsafe);
+   assert(set_no_dyn.cs_storage_img_unsafe);
+   f.dev.host_alias.dynamic = true;
+
+   /* Split cs_storage_img_alias_state from cs_img_alias_state:
+    * A conflicting alias gen on a non-storage sampled CS image poisons
+    * cs_img_unsafe / cs_img_alias_state while keeping cs_storage_img_unsafe
+    * false and cs_storage_img_alias_state + cs_storage_img_bloom exact;
+    * a conflicting alias gen on a storage CS image then fails closed. */
+   struct hk_descriptor_set set_split;
+   memset(&set_split, 0, sizeof(set_split));
+   vk_object_base_init(&f.dev.vk, &set_split.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set_split.layout = layout;
+   set_split.mapped_ptr = set_buf_bad;
+   set_split.size = sizeof(set_buf_bad);
+   const VkWriteDescriptorSet w_split_stor = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_split),
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = &info_a_stor,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_split_stor, 0, NULL);
+   assert(!set_split.cs_img_unsafe && set_split.cs_img_alias_state == 8);
+   assert(!set_split.cs_storage_img_unsafe &&
+          set_split.cs_storage_img_alias_state == 8 &&
+          set_split.cs_storage_img_bloom == bloom_a);
+
+   f.dev.image_va_alias_gen = 9;
+   const VkWriteDescriptorSet w_split_samp_mismatch = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_split),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &info_b,
+   };
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_split_samp_mismatch, 0, NULL);
+   assert(set_split.cs_img_unsafe &&
+          set_split.cs_img_alias_state == HK_VS_IMG_ALIAS_UNSAFE);
+   assert(!set_split.cs_storage_img_unsafe &&
+          set_split.cs_storage_img_alias_state == 8 &&
+          set_split.cs_storage_img_bloom == bloom_a);
+
+   /* Negative: conflicting alias gen on a CS storage image poisons storage. */
+   hk_UpdateDescriptorSets(vk_dev, 1, &w_split_stor, 0, NULL);
+   assert(set_split.cs_storage_img_unsafe &&
+          set_split.cs_storage_img_alias_state == HK_VS_IMG_ALIAS_UNSAFE);
+   f.dev.image_va_alias_gen = 7;
+
+   /* Split dev->buf_img_va_alias_gen from dev->image_va_alias_gen, track
+    * mem->had_image_destroy, and fail closed in hk_sync_atts_from_info() on
+    * img->has_buf_va_alias. */
+   {
+      struct agx_bo bo1 = {0}, bo2 = {0};
+      struct hk_device_memory mem1 = {0}, mem2 = {0};
+      mem1.bo = &bo1;
+      mem2.bo = &bo2;
+      struct hk_image bimg1, bimg2;
+      init_opt_image(&f.dev, &bimg1, 0x70000000ULL, 0, false, 0);
+      bimg1.planes[0].mem = &mem1;
+      bimg1.planes[0].bo_offset_B = 0;
+      bimg1.planes[0].layout.size_B = 0x10000;
+      init_opt_image(&f.dev, &bimg2, 0x71000000ULL, 0, false, 0);
+      bimg2.planes[0].mem = &mem2;
+      bimg2.planes[0].bo_offset_B = 0;
+      bimg2.planes[0].layout.size_B = 0x10000;
+
+      const uint64_t img_gen0 = f.dev.image_va_alias_gen;
+      const uint64_t buf_gen0 = f.dev.buf_img_va_alias_gen;
+      hk_sync_note_image_bind(&f.dev, &bimg1, &mem1);
+      assert(bimg1.va_bind_tracked && !bimg1.has_va_alias &&
+             !bimg1.has_buf_va_alias);
+
+      struct hk_image_view biv1 = {0};
+      vk_object_base_init(&f.dev.vk, &biv1.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+      biv1.vk.image = &bimg1.vk;
+      biv1.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      const VkRenderingAttachmentInfo att1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&biv1),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rinfo1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att1,
+      };
+      struct hk_sync_att_list written = {0}, excl = {0};
+      bool exact = false;
+      hk_sync_atts_from_info(&rinfo1, 1, &written, &excl, &exact);
+      assert(exact && written.count == 1 && excl.count == 1);
+
+      /* Destroying an image bumps image_va_alias_gen and sets
+       * mem->had_image_destroy WITHOUT bumping buf_img_va_alias_gen. */
+      hk_sync_note_image_destroy(&f.dev, &bimg1);
+      assert(f.dev.image_va_alias_gen == img_gen0 + 1);
+      assert(f.dev.buf_img_va_alias_gen == buf_gen0);
+      assert(mem1.had_image_destroy);
+
+      /* Binding a buffer onto memory with had_image_destroy bumps
+       * buf_img_va_alias_gen conservatively. */
+      struct hk_buffer buf1 = {0};
+      vk_object_base_init(&f.dev.vk, &buf1.vk.base, VK_OBJECT_TYPE_BUFFER);
+      buf1.vk.size = 0x4000;
+      hk_sync_note_buffer_va_bind(&f.dev, &buf1, &mem1, 0);
+      assert(f.dev.buf_img_va_alias_gen == buf_gen0 + 1);
+      hk_sync_note_buffer_destroy(&f.dev, &buf1);
+
+      /* Overlapping buffer bind onto live image sets has_buf_va_alias, bumps
+       * buf_img_va_alias_gen, and causes hk_sync_atts_from_info() to fail
+       * closed (excl.count == 0). */
+      hk_sync_note_image_bind(&f.dev, &bimg2, &mem2);
+      struct hk_buffer buf2 = {0};
+      vk_object_base_init(&f.dev.vk, &buf2.vk.base, VK_OBJECT_TYPE_BUFFER);
+      buf2.vk.size = 0x4000;
+      hk_sync_note_buffer_va_bind(&f.dev, &buf2, &mem2, 0x2000);
+      assert(bimg2.has_buf_va_alias == 1);
+      assert(f.dev.buf_img_va_alias_gen == buf_gen0 + 2);
+
+      biv1.vk.image = &bimg2.vk;
+      hk_sync_atts_from_info(&rinfo1, 1, &written, &excl, &exact);
+      assert(exact && written.count == 1 && excl.count == 0);
+
+      hk_sync_note_buffer_destroy(&f.dev, &buf2);
+      hk_sync_note_image_destroy(&f.dev, &bimg2);
+
+      /* hk_sync_note_memory_free() must bump BOTH image_va_alias_gen and
+       * buf_img_va_alias_gen symmetrically when freeing image-bound memory. */
+      struct agx_bo bo3 = {0};
+      struct hk_device_memory mem3 = {0};
+      mem3.bo = &bo3;
+      struct hk_image bimg3;
+      init_opt_image(&f.dev, &bimg3, 0x72000000ULL, 0, false, 0);
+      bimg3.planes[0].mem = &mem3;
+      bimg3.planes[0].bo_offset_B = 0;
+      bimg3.planes[0].layout.size_B = 0x10000;
+      hk_sync_note_image_bind(&f.dev, &bimg3, &mem3);
+      const uint64_t free_img_gen0 = f.dev.image_va_alias_gen;
+      const uint64_t free_buf_gen0 = f.dev.buf_img_va_alias_gen;
+      hk_sync_note_memory_free(&f.dev, &mem3);
+      assert(f.dev.image_va_alias_gen == free_img_gen0 + 1);
+      assert(f.dev.buf_img_va_alias_gen == free_buf_gen0 + 1);
+
+      f.dev.image_va_alias_gen = 7;
+   }
+
+   /* Regression: cs_storage_img_alias_state must be validated independently of
+    * cs_img_alias_state in hk_cs_compute_image_blooms() and
+    * hk_cs_compute_image_blooms_uab().
+    * Setup: src binding 0 = non-eligible sampled image (cs_img_unsafe = true),
+    * binding 1 = ALIAS_BIT optimal storage image B -> copy binding 1 to dst ->
+    * dst has cs_img_alias_state == NONE and cs_storage_img_alias_state == gen+1.
+    * On a write-only compute bind, fresh gen succeeds and notes alias_att_bloom;
+    * bumping dev->image_va_alias_gen MUST reject and return UINT64_MAX! */
+   {
+      f.dev.image_va_alias_gen = 7;
+      uint8_t src_buf[1024] = {0}, dst_buf[1024] = {0};
+      struct hk_descriptor_set src_s = {0}, dst_s = {0};
+      vk_object_base_init(&f.dev.vk, &src_s.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      vk_object_base_init(&f.dev.vk, &dst_s.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      src_s.layout = layout;
+      src_s.mapped_ptr = src_buf;
+      src_s.size = sizeof(src_buf);
+      dst_s.layout = layout;
+      dst_s.mapped_ptr = dst_buf;
+      dst_s.size = sizeof(dst_buf);
+
+      const VkDescriptorImageInfo info_untracked = {
+         .imageView = hk_image_view_to_handle(&iv_untracked),
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkDescriptorImageInfo info_b_stor = {
+         .imageView = hk_image_view_to_handle(&iv_b),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet src_writes[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&src_s),
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = &info_untracked,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&src_s),
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &info_b_stor,
+         },
+      };
+      hk_UpdateDescriptorSets(vk_dev, 2, src_writes, 0, NULL);
+      assert(src_s.cs_img_unsafe);
+      assert(!src_s.cs_storage_img_unsafe);
+      assert(src_s.cs_storage_img_alias_state == 8);
+      assert(src_s.cs_storage_img_bloom == bloom_b);
+
+      const VkCopyDescriptorSet copy_stor = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&src_s),
+         .srcBinding = 1,
+         .dstSet = hk_descriptor_set_to_handle(&dst_s),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+      };
+      hk_UpdateDescriptorSets(vk_dev, 0, NULL, 1, &copy_stor);
+      assert(dst_s.cs_img_unsafe);
+      assert(dst_s.cs_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      assert(!dst_s.cs_storage_img_unsafe);
+      assert(dst_s.cs_storage_img_alias_state == 8);
+      assert(dst_s.cs_storage_img_bloom == bloom_b);
+
+      struct hk_shader wo_shader = {0};
+      wo_shader.info.stage = MESA_SHADER_COMPUTE;
+      wo_shader.info.writes_images = true;
+      wo_shader.info.img_write_sets_mask = BITFIELD_BIT(0);
+      wo_shader.info.img_read_sets_mask = 0;
+
+      f.cmd.sync.used_alias_att_bloom = false;
+      f.cmd.sync.alias_att_bloom_gen = 0;
+      f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.push_active = 0;
+      f.cmd.state.cs.descriptors.sets[0] = &dst_s;
+
+      uint64_t wo_ab = 0, wo_wb = 0;
+      hk_cs_compute_image_blooms(&f.cmd, &wo_shader, NULL, true, false,
+                                 &wo_ab, &wo_wb);
+      assert(wo_wb == bloom_b && wo_ab == bloom_b);
+      assert(f.cmd.sync.used_alias_att_bloom);
+      assert(f.cmd.sync.alias_att_bloom_gen == 7);
+
+      /* Stale image_va_alias_gen MUST fail closed to UINT64_MAX! */
+      f.dev.image_va_alias_gen = 8;
+      hk_cs_compute_image_blooms(&f.cmd, &wo_shader, NULL, true, false,
+                                 &wo_ab, &wo_wb);
+      assert(wo_wb == UINT64_MAX && wo_ab == UINT64_MAX);
+      f.dev.image_va_alias_gen = 7;
+
+      /* hk_cs_compute_image_blooms_uab() MUST fail closed on non-NONE
+       * cs_storage_img_alias_state even when cs_img_alias_state == NONE. */
+      struct hk_descriptor_set_layout uab_l = {0};
+      uab_l.has_uab_cs_images = true;
+      struct hk_descriptor_set uab_s = {0};
+      uab_s.layout = &uab_l;
+      uab_s.alloc_id = 42;
+      wo_shader.info.img_read_sets_mask = BITFIELD_BIT(0);
+      wo_shader.info.img_write_sets_mask = BITFIELD_BIT(1);
+      f.cmd.state.cs.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      f.cmd.state.cs.descriptors.sets[0] = &uab_s;
+      f.cmd.state.cs.descriptors.sets[1] = &dst_s;
+      bool uab_ok = true;
+      uint64_t uab_base = 0;
+      hk_cs_compute_image_blooms_uab(&f.cmd, &wo_shader, NULL, true, true,
+                                     &wo_ab, &wo_wb, &uab_ok, &uab_base, NULL);
+      assert(!uab_ok);
+
+      /* Push descriptor variant: cs_img_alias_state == NONE,
+       * cs_storage_img_alias_state == 8. */
+      struct hk_push_descriptor_set *push_s = calloc(1, sizeof(*push_s));
+      assert(push_s);
+      push_s->cs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
+      push_s->cs_storage_img_alias_state = 8;
+      push_s->cs_storage_img_bloom = bloom_b;
+      wo_shader.info.img_read_sets_mask = 0;
+      wo_shader.info.img_write_sets_mask = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.bound_sets_mask = 0;
+      f.cmd.state.cs.descriptors.push_active = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.push[0] = push_s;
+      hk_cs_compute_image_blooms(&f.cmd, &wo_shader, NULL, true, false,
+                                 &wo_ab, &wo_wb);
+      assert(wo_wb == bloom_b && wo_ab == bloom_b);
+
+      f.dev.image_va_alias_gen = 8;
+      hk_cs_compute_image_blooms(&f.cmd, &wo_shader, NULL, true, false,
+                                 &wo_ab, &wo_wb);
+      assert(wo_wb == UINT64_MAX && wo_ab == UINT64_MAX);
+      f.dev.image_va_alias_gen = 7;
+
+      wo_shader.info.img_read_sets_mask = BITFIELD_BIT(0);
+      wo_shader.info.img_write_sets_mask = BITFIELD_BIT(1);
+      f.cmd.state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+      f.cmd.state.cs.descriptors.sets[0] = &uab_s;
+      f.cmd.state.cs.descriptors.push_active = BITFIELD_BIT(1);
+      f.cmd.state.cs.descriptors.push[1] = push_s;
+      uab_ok = true;
+      hk_cs_compute_image_blooms_uab(&f.cmd, &wo_shader, NULL, true, true,
+                                     &wo_ab, &wo_wb, &uab_ok, &uab_base, NULL);
+      assert(!uab_ok);
+
+      f.cmd.state.cs.descriptors.push_active = 0;
+      f.cmd.state.cs.descriptors.push[0] = NULL;
+      f.cmd.state.cs.descriptors.push[1] = NULL;
+      f.cmd.state.cs.descriptors.sets[0] = NULL;
+      f.cmd.state.cs.descriptors.sets[1] = NULL;
+      free(push_s);
+      vk_object_base_finish(&dst_s.base);
+      vk_object_base_finish(&src_s.base);
+   }
 
    /* Test hk_cs_compute_image_blooms() positive + stale-gen negative */
    struct hk_shader cs_shader;
@@ -1037,6 +1377,106 @@ test_hoist_cdm_before_vdm_rewrites_dep_ta(void)
    printf("PASS test_hoist_cdm_before_vdm_rewrites_dep_ta\n");
 }
 
+/* =========================================================================
+ * Submit-time linear-image alias handling under VK_EXT_descriptor_buffer:
+ * Without dynamic host-alias patching, enabled UAB features do not imply a
+ * linear alias at submit time while had_linear_shader_image == 0, EXCEPT when
+ * VK_EXT_descriptor_buffer is enabled (host-signaled VkEvent / wait-before-
+ * signal timeline semaphore can publish a vkGetDescriptorEXT() linear image
+ * after submit). Under host_alias.dynamic, live_linear_image_buffer_aliases
+ * governs both.
+ * ========================================================================= */
+static void
+test_submit_linear_alias_descriptor_buffer_conservative(void)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G15S, 15);
+   f.dev.host_alias.dynamic = false;
+   f.dev.had_linear_shader_image = 0;
+   f.dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind =
+      true;
+
+   struct hk_image img_a, img_b;
+   init_opt_image(&f.dev, &img_a, 0x30000000ULL, 0, false, 0);
+   init_opt_image(&f.dev, &img_b, 0x40000000ULL, 0, false, 0);
+   const uint64_t bloom_a = hk_sync_image_bloom(img_a.planes[0].addr);
+   const uint64_t bloom_b = hk_sync_image_bloom(img_b.planes[0].addr);
+   assert(bloom_a != 0 && bloom_b != 0 && (bloom_a & bloom_b) == 0);
+
+   struct hk_cs *c1 = alloc_stream(mem_ctx, &f.cmd, true);
+   c1->stats.cmds = 1;
+   c1->sync.cdm_pure_opt_img_cmds = 1;
+   c1->sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+   c1->sync.cdm_write_img_bloom = bloom_a;
+
+   VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(&f.cmd, &dep, true);
+
+   hk_sync_begin_rendering(&f.cmd, false);
+   f.cmd.state.gfx.render.att_bloom = hk_sync_image_bloom(0x50000000ULL);
+   struct hk_cs *r1 = alloc_stream(mem_ctx, &f.cmd, false);
+   hk_sync_vertex_images_bloom(&f.cmd, r1, bloom_b);
+   hk_sync_end_rendering(&f.cmd, false);
+
+   struct hk_cmd_buffer *cbs[] = {&f.cmd};
+   struct hk_sync_resolved res[2];
+   struct hk_queue q;
+
+   /* 1. UAB enabled, EXT_descriptor_buffer = false, had_linear_shader_image = 0:
+    *    submit-time linear_alias == false -> TA skips disjoint CDM write. */
+   f.dev.vk.enabled_extensions.EXT_descriptor_buffer = false;
+   memset(&q, 0, sizeof(q));
+   q.sync.exact_prior = true;
+   memset(res, 0, sizeof(res));
+   assert(hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, res));
+   assert(res[1].barrier[HK_SYNC_CDM] == 1);
+   assert(res[1].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+
+   /* 2. Same setup with EXT_descriptor_buffer = true (no dynamic patching):
+    *    submit-time linear_alias == true -> TA MUST conservatively wait on C1. */
+   f.dev.vk.enabled_extensions.EXT_descriptor_buffer = true;
+   memset(&q, 0, sizeof(q));
+   q.sync.exact_prior = true;
+   memset(res, 0, sizeof(res));
+   assert(hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, res));
+   assert(res[1].barrier[HK_SYNC_CDM] == 1);
+   assert(res[1].barrier_ta[HK_SYNC_CDM] == 1);
+
+   /* 3. Under host_alias.dynamic = true with zero live linear aliases,
+    *    EXT_descriptor_buffer = true allows TA skip; live alias restores wait. */
+   f.dev.host_alias.dynamic = true;
+   f.dev.live_linear_image_buffer_aliases = 0;
+   memset(&q, 0, sizeof(q));
+   q.sync.exact_prior = true;
+   memset(res, 0, sizeof(res));
+   assert(hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, res));
+   assert(res[1].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+
+   f.dev.live_linear_image_buffer_aliases = 1;
+   memset(&q, 0, sizeof(q));
+   q.sync.exact_prior = true;
+   memset(res, 0, sizeof(res));
+   assert(hk_sync_resolve_submit(&q, cbs, 1, false, false, 0, res));
+   assert(res[1].barrier_ta[HK_SYNC_CDM] == 1);
+
+   fixture_fini(&f);
+   ralloc_free(mem_ctx);
+   printf("PASS test_submit_linear_alias_descriptor_buffer_conservative\n");
+}
+
 int
 main(void)
 {
@@ -1045,6 +1485,7 @@ main(void)
    test_fix3b_3c_fs2cs_att_bloom_and_g15_indirect_exempt();
    test_fix4a_4b_fs2cs_cdm_barrier_deferral();
    test_hoist_cdm_before_vdm_rewrites_dep_ta();
+   test_submit_linear_alias_descriptor_buffer_conservative();
    printf("ALL hk_ta_flush_slayer tests PASSED\n");
    return 0;
 }

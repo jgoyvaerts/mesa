@@ -8812,29 +8812,40 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                write_bloom = UINT64_MAX;
             continue;
          }
-         const uint64_t alias_state = push->cs_img_alias_state;
-         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
-            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
-                (alias_state - 1) !=
-                   __atomic_load_n(&dev->image_va_alias_gen,
-                                   __ATOMIC_ACQUIRE)) {
-               if (want_read)
-                  access_bloom = UINT64_MAX;
-               if (want_write)
-                  write_bloom = UINT64_MAX;
-               continue;
-            }
-            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
-                                         alias_state - 1);
-         }
          if (want_read) {
-            if (push->cs_img_unsafe)
+            const uint64_t alias_state = push->cs_img_alias_state;
+            bool alias_ok = true;
+            if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+               if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias_state - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE)) {
+                  alias_ok = false;
+               } else {
+                  hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                               alias_state - 1);
+               }
+            }
+            if (!alias_ok || push->cs_img_unsafe)
                access_bloom = UINT64_MAX;
             else
                access_bloom |= push->cs_img_bloom;
          }
          if (want_write) {
-            if (push->cs_storage_img_unsafe)
+            const uint64_t alias_state = push->cs_storage_img_alias_state;
+            bool alias_ok = true;
+            if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+               if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias_state - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE)) {
+                  alias_ok = false;
+               } else {
+                  hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                               alias_state - 1);
+               }
+            }
+            if (!alias_ok || push->cs_storage_img_unsafe)
                write_bloom = UINT64_MAX;
             else
                write_bloom |= push->cs_storage_img_bloom;
@@ -8848,31 +8859,45 @@ hk_cs_compute_image_blooms(const struct hk_cmd_buffer *cmd,
                write_bloom = UINT64_MAX;
             continue;
          }
-         const uint64_t alias_state =
-            __atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE);
-         if (alias_state != HK_VS_IMG_ALIAS_NONE) {
-            if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
-                (alias_state - 1) !=
-                   __atomic_load_n(&dev->image_va_alias_gen,
-                                   __ATOMIC_ACQUIRE)) {
-               if (want_read)
-                  access_bloom = UINT64_MAX;
-               if (want_write)
-                  write_bloom = UINT64_MAX;
-               continue;
-            }
-            hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
-                                         alias_state - 1);
-         }
          if (want_read) {
-            if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
+            const uint64_t alias_state =
+               __atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE);
+            bool alias_ok = true;
+            if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+               if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias_state - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE)) {
+                  alias_ok = false;
+               } else {
+                  hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                               alias_state - 1);
+               }
+            }
+            if (!alias_ok ||
+                __atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
                access_bloom = UINT64_MAX;
             else
                access_bloom |=
                   __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
          }
          if (want_write) {
-            if (__atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
+            const uint64_t alias_state = __atomic_load_n(
+               &set->cs_storage_img_alias_state, __ATOMIC_ACQUIRE);
+            bool alias_ok = true;
+            if (alias_state != HK_VS_IMG_ALIAS_NONE) {
+               if (alias_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                   (alias_state - 1) !=
+                      __atomic_load_n(&dev->image_va_alias_gen,
+                                      __ATOMIC_ACQUIRE)) {
+                  alias_ok = false;
+               } else {
+                  hk_sync_note_alias_att_bloom((struct hk_cmd_buffer *)cmd,
+                                               alias_state - 1);
+               }
+            }
+            if (!alias_ok ||
+                __atomic_load_n(&set->cs_storage_img_unsafe, __ATOMIC_RELAXED))
                write_bloom = UINT64_MAX;
             else
                write_bloom |=
@@ -8951,15 +8976,17 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
          continue;
       if (desc->push_active & bit) {
          const struct hk_push_descriptor_set *push = desc->push[idx];
-         if (!push || push->cs_img_alias_state != HK_VS_IMG_ALIAS_NONE)
+         if (!push)
             return;
          if (want_read) {
-            if (push->cs_img_unsafe)
+            if (push->cs_img_alias_state != HK_VS_IMG_ALIAS_NONE ||
+                push->cs_img_unsafe)
                return;
             base_bloom |= push->cs_img_bloom;
          }
          if (want_write) {
-            if (push->cs_storage_img_unsafe)
+            if (push->cs_storage_img_alias_state != HK_VS_IMG_ALIAS_NONE ||
+                push->cs_storage_img_unsafe)
                return;
             base_bloom |= push->cs_storage_img_bloom;
          }
@@ -8979,17 +9006,18 @@ hk_cs_compute_image_blooms_uab(const struct hk_cmd_buffer *cmd,
             if (!hk_sync_uab_set_list_add(&local_sets, set, alloc_id))
                return;
          } else {
-            if (__atomic_load_n(&set->cs_img_alias_state, __ATOMIC_ACQUIRE) !=
-                HK_VS_IMG_ALIAS_NONE)
-               return;
             if (want_read) {
-               if (__atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
+               if (__atomic_load_n(&set->cs_img_alias_state,
+                                   __ATOMIC_ACQUIRE) != HK_VS_IMG_ALIAS_NONE ||
+                   __atomic_load_n(&set->cs_img_unsafe, __ATOMIC_RELAXED))
                   return;
                base_bloom |=
                   __atomic_load_n(&set->cs_img_bloom, __ATOMIC_RELAXED);
             }
             if (want_write) {
-               if (__atomic_load_n(&set->cs_storage_img_unsafe,
+               if (__atomic_load_n(&set->cs_storage_img_alias_state,
+                                   __ATOMIC_ACQUIRE) != HK_VS_IMG_ALIAS_NONE ||
+                   __atomic_load_n(&set->cs_storage_img_unsafe,
                                    __ATOMIC_RELAXED))
                   return;
                base_bloom |= __atomic_load_n(&set->cs_storage_img_bloom,

@@ -2731,6 +2731,106 @@ check_push_immutable_samplers_and_layout_switch_zeroing(enum agx_chip chip)
    util_dynarray_fini(&meta_cmd->meta_push_saves);
    free(meta_cmd);
 
+   /* 7. hk_copy_push_descriptor_set() must preserve every push-descriptor
+    *    image/alias/unsafe metadata field across hk_meta_begin()/hk_meta_end(),
+    *    both when push set 0 is active AND when a regular set 0 is bound
+    *    alongside an allocated push[0]. */
+   {
+      struct hk_cmd_buffer *mcmd = calloc(1, sizeof(*mcmd));
+      assert(mcmd);
+      mcmd->vk.base.device = &dev->vk;
+      mcmd->state.cs.descriptors.push[0] = &push->set;
+
+      struct hk_image dummy_att_a = {0}, dummy_att_b = {0};
+      push->set.vs_img_bloom = UINT64_C(0x1111);
+      push->set.gfx_img_bloom = UINT64_C(0x2222);
+      push->set.gfx_img_alias_bloom = UINT64_C(0x3333);
+      push->set.cs_img_bloom = UINT64_C(0x4444);
+      push->set.cs_storage_img_bloom = UINT64_C(0x5555);
+      push->set.vs_img_alias_state = 10;
+      push->set.gfx_img_alias_state = 11;
+      push->set.cs_img_alias_state = 12;
+      push->set.cs_storage_img_alias_state = 13;
+      push->set.vs_img_unsafe = true;
+      push->set.gfx_img_unsafe = true;
+      push->set.gfx_img_alias_unsafe = true;
+      push->set.cs_img_unsafe = true;
+      push->set.cs_storage_img_unsafe = true;
+      push->set.gfx_img_view_bloom = UINT64_C(0x6666);
+      push->set.gfx_att_imgs[0] = &dummy_att_a.vk;
+      push->set.gfx_att_imgs[1] = &dummy_att_b.vk;
+      push->set.gfx_att_img_count = 2;
+      push->set.gfx_img_view_unsafe = true;
+      push->set.has_alias_fd = true;
+      push->set.has_sparse_residency_writable_buf = true;
+      push->set.has_minmax_sampler = true;
+      push->set.border_sampler_flags = HK_BORDER_SAMPLER_CUSTOM;
+
+      /* 7a. Active push set 0 across different-layout meta push. */
+      mcmd->state.cs.descriptors.push_active = BITFIELD_BIT(0);
+      struct hk_meta_save msave = {0};
+      hk_meta_begin(mcmd, &msave, VK_PIPELINE_BIND_POINT_COMPUTE);
+      assert(hk_push_descriptor_set_update(&push->set, plain_layout, 1,
+                                           &w_ubo_b1));
+      assert(push->set.cs_storage_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      assert(push->set.cs_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      assert(push->set.vs_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      assert(push->set.gfx_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      assert(push->set.cs_storage_img_bloom == 0);
+      assert(!push->set.cs_storage_img_unsafe);
+      assert(!push->set.has_alias_fd);
+      assert(!push->set.has_sparse_residency_writable_buf);
+      assert(!push->set.has_minmax_sampler);
+      assert(push->set.border_sampler_flags == 0);
+
+      hk_meta_end(mcmd, &msave, VK_PIPELINE_BIND_POINT_COMPUTE);
+      assert(push->set.vs_img_bloom == UINT64_C(0x1111));
+      assert(push->set.gfx_img_bloom == UINT64_C(0x2222));
+      assert(push->set.gfx_img_alias_bloom == UINT64_C(0x3333));
+      assert(push->set.cs_img_bloom == UINT64_C(0x4444));
+      assert(push->set.cs_storage_img_bloom == UINT64_C(0x5555));
+      assert(push->set.vs_img_alias_state == 10);
+      assert(push->set.gfx_img_alias_state == 11);
+      assert(push->set.cs_img_alias_state == 12);
+      assert(push->set.cs_storage_img_alias_state == 13);
+      assert(push->set.vs_img_unsafe);
+      assert(push->set.gfx_img_unsafe);
+      assert(push->set.gfx_img_alias_unsafe);
+      assert(push->set.cs_img_unsafe);
+      assert(push->set.cs_storage_img_unsafe);
+      assert(push->set.gfx_img_view_bloom == UINT64_C(0x6666));
+      assert(push->set.gfx_att_img_count == 2);
+      assert(push->set.gfx_att_imgs[0] == &dummy_att_a.vk);
+      assert(push->set.gfx_att_imgs[1] == &dummy_att_b.vk);
+      assert(push->set.gfx_img_view_unsafe);
+      assert(push->set.has_alias_fd);
+      assert(push->set.has_sparse_residency_writable_buf);
+      assert(push->set.has_minmax_sampler);
+      assert(push->set.border_sampler_flags == HK_BORDER_SAMPLER_CUSTOM);
+
+      /* 7b. Regular set 0 bound alongside saved push[0]: hk_meta_end() must
+       *     still restore push[0] metadata intact instead of leaving meta's
+       *     cleared state behind. */
+      mcmd->state.cs.descriptors.push_active = 0;
+      mcmd->state.cs.descriptors.sets[0] = ref_a;
+      mcmd->state.cs.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+      memset(&msave, 0, sizeof(msave));
+      hk_meta_begin(mcmd, &msave, VK_PIPELINE_BIND_POINT_COMPUTE);
+      assert(hk_push_descriptor_set_update(&push->set, plain_layout, 1,
+                                           &w_ubo_b1));
+      assert(push->set.cs_storage_img_alias_state == HK_VS_IMG_ALIAS_NONE);
+      hk_meta_end(mcmd, &msave, VK_PIPELINE_BIND_POINT_COMPUTE);
+      assert(mcmd->state.cs.descriptors.sets[0] == ref_a);
+      assert(push->set.cs_storage_img_alias_state == 13);
+      assert(push->set.cs_img_alias_state == 12);
+      assert(push->set.cs_storage_img_bloom == UINT64_C(0x5555));
+      assert(push->set.has_alias_fd);
+      assert(push->set.has_sparse_residency_writable_buf);
+
+      util_dynarray_fini(&mcmd->meta_push_saves);
+      free(mcmd);
+   }
+
    free(push);
    ref_pool->bo = NULL;
    ref_pool->mapped_ptr = NULL;
