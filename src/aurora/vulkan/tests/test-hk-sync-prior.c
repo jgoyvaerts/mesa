@@ -23577,6 +23577,186 @@ test_compute_ta_barriers(void)
 }
 
 static void
+test_va_ranges_and_deferred_uab_structs(void)
+{
+   /* 1. Sorted coalescing, touching-interval merge, and 32-range overflow
+    *    keeps exact=true, coarsened=true, and a sound conservative superset. */
+   struct hk_sync_va_ranges v;
+   hk_sync_va_ranges_init_exact(&v);
+   T("init_exact starts empty and non-coarsened",
+     v.exact && !v.coarsened && v.count == 0);
+
+   /* Touching and overlapping intervals coalesce without growing count. */
+   T("add [0x1000, 0x2000)", hk_sync_va_ranges_add(&v, 0x1000, 0x2000));
+   T("add touching [0x2000, 0x3000)", hk_sync_va_ranges_add(&v, 0x2000, 0x3000));
+   T("touching intervals coalesce to 1",
+     v.count == 1 && v.r[0].lo == 0x1000 && v.r[0].hi == 0x3000 && !v.coarsened);
+   T("add empty [0, 0) is no-op", hk_sync_va_ranges_add(&v, 0, 0));
+   T("add empty size=0 is no-op", hk_sync_va_ranges_add_size(&v, 0, 0));
+   T("empty adds keep count == 1", v.count == 1 && v.exact);
+
+   hk_sync_va_ranges_init_exact(&v);
+   for (unsigned i = 0; i < HK_SYNC_MAX_VA_RANGES; ++i) {
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      T("add 32 disjoint ranges", hk_sync_va_ranges_add(&v, lo, lo + 0x1000ull));
+   }
+   T("32 disjoint ranges stay uncoarsened",
+     v.exact && !v.coarsened && v.count == HK_SYNC_MAX_VA_RANGES);
+   for (unsigned i = HK_SYNC_MAX_VA_RANGES; i < HK_SYNC_MAX_VA_RANGES + 4; ++i) {
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      T("overflow ranges coarsen cleanly",
+        hk_sync_va_ranges_add(&v, lo, lo + 0x1000ull));
+   }
+   T("overflow preserves exact=true, sets coarsened=true, caps at 32",
+     v.exact && v.coarsened && v.count == HK_SYNC_MAX_VA_RANGES);
+   for (unsigned i = 0; i < HK_SYNC_MAX_VA_RANGES + 4; ++i) {
+      struct hk_sync_va_ranges probe;
+      hk_sync_va_ranges_init_exact(&probe);
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      T("probe range add", hk_sync_va_ranges_add(&probe, lo, lo + 0x1000ull));
+      T("coarsened set still covers every added interval",
+        hk_sync_va_ranges_overlap(&v, &probe));
+   }
+   struct hk_sync_va_ranges far_probe;
+   hk_sync_va_ranges_init_exact(&far_probe);
+   T("far probe add",
+     hk_sync_va_ranges_add(&far_probe, 0x80000000ull, 0x80001000ull));
+   T("far probe stays disjoint", !hk_sync_va_ranges_overlap(&v, &far_probe));
+
+   /* 2. Merging two 20-range sets (>32) stays exact=true and sound. */
+   struct hk_sync_va_ranges a, b;
+   hk_sync_va_ranges_init_exact(&a);
+   hk_sync_va_ranges_init_exact(&b);
+   for (unsigned i = 0; i < 20; ++i) {
+      T("add a[i]",
+        hk_sync_va_ranges_add(&a, 0x20000000ull + i * 0x10000ull,
+                              0x20000000ull + i * 0x10000ull + 0x1000ull));
+      T("add b[i]",
+        hk_sync_va_ranges_add(&b, 0x30000000ull + i * 0x10000ull,
+                              0x30000000ull + i * 0x10000ull + 0x1000ull));
+   }
+   hk_sync_va_ranges_merge(&a, &b);
+   T("merge >32 ranges stays exact, coarsened, and covers b",
+     a.exact && a.coarsened && a.count == HK_SYNC_MAX_VA_RANGES &&
+     hk_sync_va_ranges_overlap(&a, &b) &&
+     !hk_sync_va_ranges_overlap(&a, &far_probe));
+
+   /* 3. 128B cache-line and 4B word overlap boundary checks (near UINT64_MAX). */
+   struct hk_sync_va_ranges cl_a, cl_b;
+   hk_sync_va_ranges_init_exact(&cl_a);
+   hk_sync_va_ranges_init_exact(&cl_b);
+   T("add cl_a [0x1000, 0x1001)", hk_sync_va_ranges_add(&cl_a, 0x1000, 0x1001));
+   T("add cl_b [0x107f, 0x1080)", hk_sync_va_ranges_add(&cl_b, 0x107f, 0x1080));
+   T("byte-disjoint ranges in same 128B line overlap in _cl but not _4b",
+     !hk_sync_va_ranges_overlap(&cl_a, &cl_b) &&
+     !hk_sync_va_ranges_overlap_4b(&cl_a, &cl_b) &&
+     hk_sync_va_ranges_overlap_cl(&cl_a, &cl_b));
+
+   hk_sync_va_ranges_init_exact(&cl_a);
+   hk_sync_va_ranges_init_exact(&cl_b);
+   T("add 4b_a [0x1000, 0x1001)", hk_sync_va_ranges_add(&cl_a, 0x1000, 0x1001));
+   T("add 4b_b [0x1003, 0x1004)", hk_sync_va_ranges_add(&cl_b, 0x1003, 0x1004));
+   T("byte-disjoint ranges in same 4B word overlap in _4b",
+     !hk_sync_va_ranges_overlap(&cl_a, &cl_b) &&
+     hk_sync_va_ranges_overlap_4b(&cl_a, &cl_b));
+
+   hk_sync_va_ranges_init_exact(&cl_a);
+   hk_sync_va_ranges_init_exact(&cl_b);
+   T("add cl_a [0x1000, 0x1080)", hk_sync_va_ranges_add(&cl_a, 0x1000, 0x1080));
+   T("add cl_b [0x1080, 0x1100)", hk_sync_va_ranges_add(&cl_b, 0x1080, 0x1100));
+   T("adjacent distinct 128B cache lines are disjoint in _cl",
+     !hk_sync_va_ranges_overlap_cl(&cl_a, &cl_b));
+
+   hk_sync_va_ranges_init_exact(&cl_a);
+   hk_sync_va_ranges_init_exact(&cl_b);
+   T("add near UINT64_MAX [UINT64_MAX-16, UINT64_MAX)",
+     hk_sync_va_ranges_add_size(&cl_a, UINT64_MAX - 16, 16));
+   T("add lower line [UINT64_MAX-256, UINT64_MAX-128)",
+     hk_sync_va_ranges_add_size(&cl_b, UINT64_MAX - 256, 128));
+   T("near-UINT64_MAX 128B cl and 4B checks do not overflow",
+     !hk_sync_va_ranges_overlap_cl(&cl_a, &cl_b) &&
+     !hk_sync_va_ranges_overlap_4b(&cl_a, &cl_b));
+
+   /* 4. Poison semantics: overflow, zero addr, inverted bounds, and merge. */
+   struct hk_sync_va_ranges bad;
+   hk_sync_va_ranges_init_exact(&bad);
+   T("addr+size overflow poisons",
+     !hk_sync_va_ranges_add_size(&bad, UINT64_MAX - 0x100, 0x200) &&
+     !bad.exact && bad.count == 0);
+   T("poisoned overlaps everything (byte, 4b, and cl)",
+     hk_sync_va_ranges_overlap(&bad, &far_probe) &&
+     hk_sync_va_ranges_overlap_4b(&bad, &far_probe) &&
+     hk_sync_va_ranges_overlap_cl(&bad, &far_probe));
+   T("poisoned rejects subsequent adds",
+     !hk_sync_va_ranges_add(&bad, 0x4000, 0x5000) && !bad.exact);
+
+   hk_sync_va_ranges_init_exact(&bad);
+   T("zero lo with nonzero hi poisons",
+     !hk_sync_va_ranges_add(&bad, 0, 0x100) && !bad.exact);
+   hk_sync_va_ranges_init_exact(&bad);
+   T("lo > hi poisons",
+     !hk_sync_va_ranges_add(&bad, 0x2000, 0x1000) && !bad.exact);
+   hk_sync_va_ranges_merge(&far_probe, &bad);
+   T("merging poisoned src poisons dst", !far_probe.exact);
+
+   /* 5. Deferred buffer & image set dedup, merge, and capacity limits. */
+   struct hk_sync_deferred_buf_sets bsets = {0};
+   const struct hk_descriptor_set *fake_set = (const void *)(uintptr_t)0x1000;
+   T("deferred buf add rejects alloc_id=0",
+     !hk_sync_deferred_buf_sets_add(&bsets, fake_set, 0,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    HK_SYNC_BUF_KIND_UBO, 0));
+   T("deferred buf add UBO",
+     hk_sync_deferred_buf_sets_add(&bsets, fake_set, 7,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    HK_SYNC_BUF_KIND_UBO, 0xff));
+   T("UBO-only ignores ssbo_binding_mask",
+     bsets.count == 1 && bsets.e[0].ssbo_binding_mask == 0);
+   T("dedup merges SSBO kind and binding mask",
+     hk_sync_deferred_buf_sets_add(&bsets, fake_set, 7,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    HK_SYNC_BUF_KIND_SSBO, 0x5));
+   T("deduped entry has ALL kinds and mask 0x5",
+     bsets.count == 1 && bsets.e[0].buf_kind_mask == HK_SYNC_BUF_KIND_ALL &&
+     bsets.e[0].ssbo_binding_mask == 0x5);
+   for (unsigned i = 1; i < HK_SYNC_MAX_DEFERRED_BUF_SETS; ++i) {
+      T("fill deferred buf sets",
+        hk_sync_deferred_buf_sets_add(&bsets, fake_set + i, 10 + i,
+                                      VK_SHADER_STAGE_COMPUTE_BIT,
+                                      HK_SYNC_BUF_KIND_UBO, 0));
+   }
+   T("17th distinct deferred buf set fails closed",
+     !hk_sync_deferred_buf_sets_add(&bsets, fake_set + 99, 99,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    HK_SYNC_BUF_KIND_UBO, 0));
+
+   struct hk_sync_deferred_img_sets isets = {0};
+   for (unsigned i = 0; i < HK_SYNC_MAX_DEFERRED_IMG_SETS; ++i) {
+      T("fill deferred img sets",
+        hk_sync_deferred_img_sets_add(&isets, fake_set + i, 100 + i));
+   }
+   T("duplicate deferred img set succeeds at capacity",
+     hk_sync_deferred_img_sets_add(&isets, fake_set, 100) &&
+     isets.count == HK_SYNC_MAX_DEFERRED_IMG_SETS);
+   T("33rd distinct deferred img set fails closed",
+     !hk_sync_deferred_img_sets_add(&isets, fake_set + 99, 999));
+
+   /* 6. Bloom hash must not have periodic stride-3 collisions on 64KB VAs. */
+   uint64_t blooms[16];
+   uint64_t union_mask = 0;
+   for (unsigned i = 0; i < 16; ++i) {
+      blooms[i] = hk_sync_image_bloom(0x10000000ull + i * 0x10000ull);
+      T("bloom bit is single power of two",
+        blooms[i] != 0 && util_is_power_of_two_or_zero64(blooms[i]));
+      union_mask |= blooms[i];
+   }
+   for (unsigned i = 0; i + 3 < 16; ++i)
+      T("bloom avoids stride-3 64KB collisions", blooms[i] != blooms[i + 3]);
+   T("16 64KB VAs spread across >= 12 bloom buckets",
+     util_bitcount64(union_mask) >= 12);
+}
+
+static void
 test_uab_set_mask_and_cdm_write_bloom_ta(void)
 {
    const uint64_t bloom_a = UINT64_C(1) << 3;
@@ -26062,6 +26242,7 @@ main(void)
    run_test(test_agx2_aurora_v2_overlap);
    run_test(test_general_cdm_ro_and_att_vdm_narrowing);
    run_test(test_compute_ta_barriers);
+   run_test(test_va_ranges_and_deferred_uab_structs);
    run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
    run_test(test_forget_stream_cross_sq_masks);
    printf("RESULT checks=%u failures=%u\n", tests, failures);

@@ -874,6 +874,241 @@ test_classic_as(void)
    CHECK(rebuild->sync.resolved.barrier[cdm] == 1);
 }
 
+/* >HK_SYNC_MAX_VA_RANGES coalescing preserves exact=true as a sound superset,
+ * and hk_sync_image_bloom() avoids period-3 collisions on 64KB VAs. */
+static void
+test_va_ranges_coalesce(void)
+{
+   struct hk_sync_va_ranges v;
+   hk_sync_va_ranges_init_exact(&v);
+   for (unsigned i = 0; i < 20; ++i) {
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      CHECK(hk_sync_va_ranges_add(&v, lo, lo + 0x1000ull));
+   }
+   CHECK(v.exact);
+   CHECK(v.count == 20);
+   for (unsigned i = 20; i < HK_SYNC_MAX_VA_RANGES + 4; ++i) {
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      CHECK(hk_sync_va_ranges_add(&v, lo, lo + 0x1000ull));
+   }
+   CHECK(v.exact);
+   CHECK(v.count == HK_SYNC_MAX_VA_RANGES);
+   for (unsigned i = 0; i < HK_SYNC_MAX_VA_RANGES + 4; ++i) {
+      struct hk_sync_va_ranges probe;
+      hk_sync_va_ranges_init_exact(&probe);
+      const uint64_t lo = 0x10000000ull + i * 0x10000ull;
+      CHECK(hk_sync_va_ranges_add(&probe, lo, lo + 0x1000ull));
+      CHECK(hk_sync_va_ranges_overlap(&v, &probe));
+   }
+   struct hk_sync_va_ranges far_probe;
+   hk_sync_va_ranges_init_exact(&far_probe);
+   CHECK(hk_sync_va_ranges_add(&far_probe, 0x80000000ull, 0x80001000ull));
+   CHECK(!hk_sync_va_ranges_overlap(&v, &far_probe));
+
+   /* Merging two 20-range sets (>32) stays exact=true and sound. */
+   struct hk_sync_va_ranges a, b;
+   hk_sync_va_ranges_init_exact(&a);
+   hk_sync_va_ranges_init_exact(&b);
+   for (unsigned i = 0; i < 20; ++i) {
+      CHECK(hk_sync_va_ranges_add(&a, 0x20000000ull + i * 0x10000ull,
+                                  0x20000000ull + i * 0x10000ull + 0x1000ull));
+      CHECK(hk_sync_va_ranges_add(&b, 0x30000000ull + i * 0x10000ull,
+                                  0x30000000ull + i * 0x10000ull + 0x1000ull));
+   }
+   hk_sync_va_ranges_merge(&a, &b);
+   CHECK(a.exact && a.count == HK_SYNC_MAX_VA_RANGES);
+   CHECK(hk_sync_va_ranges_overlap(&a, &b));
+   CHECK(!hk_sync_va_ranges_overlap(&a, &far_probe));
+
+   /* Out-of-order insertion and multi-interval bridge coalescing. */
+   struct hk_sync_va_ranges bridge;
+   hk_sync_va_ranges_init_exact(&bridge);
+   CHECK(hk_sync_va_ranges_add(&bridge, 0x8000, 0x9000));
+   CHECK(hk_sync_va_ranges_add(&bridge, 0x1000, 0x2000));
+   CHECK(hk_sync_va_ranges_add(&bridge, 0x4000, 0x5000));
+   CHECK(bridge.count == 3 && !bridge.coarsened);
+   CHECK(bridge.r[0].lo == 0x1000 && bridge.r[1].lo == 0x4000 &&
+         bridge.r[2].lo == 0x8000);
+   CHECK(hk_sync_va_ranges_add(&bridge, 0x1800, 0x8500));
+   CHECK(bridge.count == 1 && !bridge.coarsened && bridge.r[0].lo == 0x1000 &&
+         bridge.r[0].hi == 0x9000);
+
+   /* Smallest-gap coarsening folds the closest pair while preserving large gaps. */
+   struct hk_sync_va_ranges sg;
+   hk_sync_va_ranges_init_exact(&sg);
+   for (unsigned i = 0; i < HK_SYNC_MAX_VA_RANGES; ++i) {
+      const uint64_t lo = 0x40000000ull + i * 0x100000ull;
+      CHECK(hk_sync_va_ranges_add(&sg, lo, lo + 0x1000ull));
+   }
+   /* Insert right beside slot 5 with a tiny 0x100 gap (all other gaps >= 0xff000). */
+   const uint64_t tight_lo = 0x40000000ull + 5 * 0x100000ull + 0x1100ull;
+   CHECK(hk_sync_va_ranges_add(&sg, tight_lo, tight_lo + 0x1000ull));
+   CHECK(sg.exact && sg.coarsened && sg.count == HK_SYNC_MAX_VA_RANGES);
+   CHECK(sg.r[5].lo == 0x40000000ull + 5 * 0x100000ull &&
+         sg.r[5].hi == tight_lo + 0x1000ull);
+   /* Gap between slot 0 and slot 1 remains uncovered and disjoint. */
+   struct hk_sync_va_ranges gap_probe;
+   hk_sync_va_ranges_init_exact(&gap_probe);
+   CHECK(hk_sync_va_ranges_add(&gap_probe, 0x40050000ull, 0x40051000ull));
+   CHECK(!hk_sync_va_ranges_overlap(&sg, &gap_probe));
+
+   /* Merging a coarsened src propagates coarsened even below 32 ranges. */
+   struct hk_sync_va_ranges dst_small, src_coarse;
+   hk_sync_va_ranges_init_exact(&dst_small);
+   hk_sync_va_ranges_init_exact(&src_coarse);
+   CHECK(hk_sync_va_ranges_add(&dst_small, 0x1000, 0x2000));
+   CHECK(hk_sync_va_ranges_add(&src_coarse, 0x4000, 0x5000));
+   src_coarse.coarsened = true;
+   hk_sync_va_ranges_merge(&dst_small, &src_coarse);
+   CHECK(dst_small.exact && dst_small.coarsened && dst_small.count == 2);
+
+   /* 4B word vs 128B cache-line boundary & direct cl_array check. */
+   struct hk_sync_va_ranges w0, w1;
+   hk_sync_va_ranges_init_exact(&w0);
+   hk_sync_va_ranges_init_exact(&w1);
+   CHECK(hk_sync_va_ranges_add(&w0, 0x1000, 0x1004));
+   CHECK(hk_sync_va_ranges_add(&w1, 0x1004, 0x1008));
+   CHECK(!hk_sync_va_ranges_overlap(&w0, &w1));
+   CHECK(!hk_sync_va_ranges_overlap_4b(&w0, &w1));
+   CHECK(hk_sync_va_ranges_overlap_cl(&w0, &w1));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, w1.r, w1.count));
+
+   /* Overflow / zero address fails closed (poisons) and poisoned dst stays poisoned. */
+   struct hk_sync_va_ranges bad;
+   hk_sync_va_ranges_init_exact(&bad);
+   CHECK(!hk_sync_va_ranges_add_size(&bad, UINT64_MAX - 0x100, 0x200));
+   CHECK(!bad.exact);
+   CHECK(hk_sync_va_ranges_overlap(&bad, &far_probe));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&bad, far_probe.r, far_probe.count));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&bad, NULL, 0));
+   hk_sync_va_ranges_merge(&bad, &far_probe);
+   CHECK(!bad.exact && bad.count == 0);
+
+   /* hk_sync_va_ranges_overlap_cl_array() skips empty ranges and fails closed
+    * on NULL array, zero lo, zero hi (no underflow), and inverted lo > hi. */
+   struct hk_sync_va_ranges empty_a;
+   hk_sync_va_ranges_init_exact(&empty_a);
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, NULL, 1));
+   const struct hk_sync_va_range empty_r[] = {
+      {0, 0},
+      {0x1000, 0x1000},
+      {0x4000, 0x4000},
+   };
+   CHECK(!hk_sync_va_ranges_overlap_cl_array(&w0, empty_r, ARRAY_SIZE(empty_r)));
+   CHECK(!hk_sync_va_ranges_overlap_cl_array(&empty_a, empty_r,
+                                             ARRAY_SIZE(empty_r)));
+   const struct hk_sync_va_range zero_lo_r[] = {{0, 0x100}};
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, zero_lo_r, 1));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&empty_a, zero_lo_r, 1));
+   const struct hk_sync_va_range zero_hi_r[] = {{0x4000, 0}};
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, zero_hi_r, 1));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&empty_a, zero_hi_r, 1));
+   const struct hk_sync_va_range inv_r[] = {{0x4000, 0x2000}};
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, inv_r, 1));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&empty_a, inv_r, 1));
+   const struct hk_sync_va_range trailing_bad_r[] = {
+      {0x8000, 0x9000},
+      {0xa000, 0},
+   };
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, trailing_bad_r,
+                                            ARRAY_SIZE(trailing_bad_r)));
+   /* Unsorted r[] must fail closed even when r[0] already advanced past a. */
+   const struct hk_sync_va_range unsorted_r[] = {
+      {0x8000, 0x9000},
+      {0x1000, 0x1004},
+   };
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, unsorted_r,
+                                            ARRAY_SIZE(unsorted_r)));
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&empty_a, unsorted_r,
+                                            ARRAY_SIZE(unsorted_r)));
+   const struct hk_sync_va_range unsorted_with_empty_r[] = {
+      {0x8000, 0x9000},
+      {0, 0},
+      {0x1000, 0x1004},
+   };
+   CHECK(hk_sync_va_ranges_overlap_cl_array(&w0, unsorted_with_empty_r,
+                                            ARRAY_SIZE(unsorted_with_empty_r)));
+   const struct hk_sync_va_range sorted_disjoint_r[] = {
+      {0x4000, 0x5000},
+      {0x4000, 0x5000},
+      {0x8000, 0x9000},
+   };
+   CHECK(!hk_sync_va_ranges_overlap_cl_array(&w0, sorted_disjoint_r,
+                                             ARRAY_SIZE(sorted_disjoint_r)));
+
+   /* Deferred UAB buffer & image set containers: insert, dedup, merge, overflow. */
+   struct hk_sync_deferred_buf_sets bdst = {0}, bsrc = {0};
+   const struct hk_descriptor_set *s0 = (const void *)(uintptr_t)0x2000;
+   CHECK(!hk_sync_deferred_buf_sets_add(NULL, s0, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(!hk_sync_deferred_buf_sets_add(&bdst, NULL, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(!hk_sync_deferred_buf_sets_add(&bdst, s0, 1, 0,
+                                        HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(!hk_sync_deferred_buf_sets_add(&bdst, s0, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        0, 0));
+   CHECK(!hk_sync_deferred_buf_sets_merge(NULL, &bsrc));
+   CHECK(!hk_sync_deferred_buf_sets_merge(&bdst, NULL));
+   CHECK(hk_sync_deferred_buf_sets_add(&bdst, s0, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_UBO, 0x10));
+   /* Distinct stage_mask or alloc_id must not collapse onto existing entry. */
+   CHECK(hk_sync_deferred_buf_sets_add(&bdst, s0, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(hk_sync_deferred_buf_sets_add(&bdst, s0, 2, VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_SSBO, 0x3));
+   CHECK(bdst.count == 3);
+   /* Merge overlapping + disjoint entries, then confirm overflow fails closed. */
+   CHECK(hk_sync_deferred_buf_sets_add(&bsrc, s0, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_SSBO, 0xc));
+   CHECK(hk_sync_deferred_buf_sets_add(&bsrc, s0 + 1, 3,
+                                       VK_SHADER_STAGE_COMPUTE_BIT,
+                                       HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(hk_sync_deferred_buf_sets_merge(&bdst, &bsrc));
+   CHECK(bdst.count == 4 &&
+         bdst.e[0].buf_kind_mask == HK_SYNC_BUF_KIND_ALL &&
+         bdst.e[0].ssbo_binding_mask == 0xc);
+   struct hk_sync_deferred_buf_sets bfill = {0};
+   for (unsigned i = 0; i < HK_SYNC_MAX_DEFERRED_BUF_SETS; ++i)
+      CHECK(hk_sync_deferred_buf_sets_add(&bfill, s0 + 100 + i, 100 + i,
+                                          VK_SHADER_STAGE_COMPUTE_BIT,
+                                          HK_SYNC_BUF_KIND_UBO, 0));
+   CHECK(!hk_sync_deferred_buf_sets_merge(&bdst, &bfill));
+
+   struct hk_sync_deferred_img_sets idst = {0}, isrc = {0};
+   CHECK(!hk_sync_deferred_img_sets_add(NULL, s0, 1));
+   CHECK(!hk_sync_deferred_img_sets_add(&idst, NULL, 1));
+   CHECK(!hk_sync_deferred_img_sets_add(&idst, s0, 0));
+   CHECK(!hk_sync_deferred_img_sets_merge(NULL, &isrc));
+   CHECK(!hk_sync_deferred_img_sets_merge(&idst, NULL));
+   CHECK(hk_sync_deferred_img_sets_add(&idst, s0, 1));
+   CHECK(hk_sync_deferred_img_sets_add(&idst, s0, 2));
+   CHECK(idst.count == 2);
+   CHECK(hk_sync_deferred_img_sets_add(&isrc, s0, 1));
+   CHECK(hk_sync_deferred_img_sets_add(&isrc, s0 + 1, 3));
+   CHECK(hk_sync_deferred_img_sets_merge(&idst, &isrc));
+   CHECK(idst.count == 3);
+   struct hk_sync_deferred_img_sets ifill = {0};
+   for (unsigned i = 0; i < HK_SYNC_MAX_DEFERRED_IMG_SETS; ++i)
+      CHECK(hk_sync_deferred_img_sets_add(&ifill, s0 + 200 + i, 200 + i));
+   CHECK(!hk_sync_deferred_img_sets_merge(&idst, &ifill));
+
+   /* Bloom hash must avoid periodic collisions and spread broadly on 64KB VAs. */
+   uint64_t blooms[64];
+   uint64_t union_mask16 = 0;
+   uint64_t union_mask64 = 0;
+   for (unsigned i = 0; i < 64; ++i) {
+      blooms[i] = hk_sync_image_bloom(0x10000000ull + i * 0x10000ull);
+      CHECK(blooms[i] != 0 && util_is_power_of_two_or_zero64(blooms[i]));
+      if (i < 16)
+         union_mask16 |= blooms[i];
+      union_mask64 |= blooms[i];
+   }
+   for (unsigned i = 0; i + 3 < 16; ++i)
+      CHECK(blooms[i] != blooms[i + 3]);
+   CHECK(util_bitcount64(union_mask16) >= 12);
+   CHECK(util_bitcount64(union_mask64) >= 32);
+}
+
 /* Read normalized packet prefixes from replay-hk-sync.py. The log omits
  * the queue base. Preserve earlier ordinals as opaque historical roots in
  * the lower half of the address space. No guessed cross-chunk path can
@@ -1064,6 +1299,7 @@ main(int argc, char **argv)
    test_stage_prefixes();
    test_classic_as();
    test_render_consumers();
+   test_va_ranges_coalesce();
    test_dag_harmonization();
    ralloc_free(ctx);
    printf("%u checks passed\n", checks);
